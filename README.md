@@ -22,8 +22,16 @@ Build the client on the Mac and the runner on the Linux machine:
 cargo build --release --locked
 ```
 
-Install each machine's `target/release/rbuild` somewhere on that machine. Both
-executables are named `rbuild`. The client starts the Linux executable in its
+Install each machine's `target/release/rbuild` in its per-user binary directory:
+
+```sh
+mkdir -p ~/.local/bin
+install -m 755 target/release/rbuild ~/.local/bin/rbuild
+```
+
+Add `~/.local/bin` to the local shell's `PATH` to invoke `rbuild` directly. The
+client finds the default remote runner without requiring it on the remote `PATH`.
+Both executables are named `rbuild`. The client starts the Linux executable in its
 internal `worker` mode over SSH. Install the same rbuild version on both machines.
 Build for each machine's operating system and
 architecture; the Mac executable will not run on Linux.
@@ -32,6 +40,15 @@ Both machines need SSH and rsync. The remote machine also needs the tools and
 dependencies for the command being run. Rbuild does not install them. Configure
 the SSH connection normally, including host keys and authentication.
 
+To build this project remotely using its `rbuild.toml` configuration:
+
+```sh
+just build
+```
+
+This builds and runs the current local client, then executes `cargo build --locked`
+on the configured remote machine.
+
 ## Project setup
 
 Put `rbuild.toml` at the root of the local project:
@@ -39,8 +56,6 @@ Put `rbuild.toml` at the root of the local project:
 ```toml
 [remote]
 host = "ubuntu-dev"
-runner = "/home/ubuntu/.local/bin/rbuild"
-root = "/home/ubuntu/work/shop"
 
 [env]
 forward = ["BUILD_LABEL"]
@@ -49,8 +64,31 @@ forward = ["BUILD_LABEL"]
 RUST_BACKTRACE = "1"
 ```
 
-The remote host uses your OpenSSH configuration. The runner and root paths
-are absolute remote paths. `remote.root` is a container for invocation workspaces.
+Only `remote.host` is required; it uses your OpenSSH configuration. Defaults are
+persistent directories owned by the remote user, requiring no sudo:
+
+| Location | Remote default |
+| --- | --- |
+| Runner | `~/.local/bin/rbuild` |
+| Project root | `${XDG_STATE_HOME:-~/.local/state}/rbuild/projects/<project-id>` |
+| Cargo compiled cache | `${XDG_CACHE_HOME:-~/.cache}/rbuild/projects/<project-id>/cargo-build` |
+| Cargo home | Existing `CARGO_HOME`, otherwise `~/.cargo` |
+
+Here `~` means the remote user's home. The worker reads the remote `HOME` and XDG
+environment; empty or relative XDG values use the home-based fallback. The project
+ID combines the local checkout's name with a stable hash of its canonical path,
+so separate checkouts with the same name have separate project caches. Moving a
+checkout changes its ID.
+
+You can override `remote.runner` and `remote.root` with absolute remote paths or
+paths starting with `~/`. A runner name such as `rbuild` can also use the remote
+`PATH`. An explicit root preserves the existing cache location,
+`<remote.root>/.rbuild/cargo-build`; rbuild does not migrate existing directories.
+Native Cargo cache settings take precedence over rbuild's defaults. See the
+[XDG directory specification](https://specifications.freedesktop.org/basedir/latest/)
+and [Cargo home documentation](https://doc.rust-lang.org/cargo/guide/cargo-home.html).
+
+The resolved remote root is a container for invocation workspaces.
 Each invocation gets a new, empty directory beneath
 `<remote.root>/.rbuild/invocations/run-*/`. Concurrent invocations use separate
 source trees and target directories, including when clients use aliases for the
@@ -121,8 +159,8 @@ Use absolute remote paths for shared caches so they survive workspace cleanup.
 
 For Cargo, the global cache in `CARGO_HOME` reuses downloaded registry and Git
 dependencies across invocations. Rbuild also defaults `CARGO_BUILD_BUILD_DIR` to
-`<remote.root>/.rbuild/cargo-build`, keeping Cargo's native intermediate cache
-outside disposable workspaces. Cargo versions supporting that setting reuse
+the compiled cache directory described above, keeping Cargo's native intermediate
+cache outside disposable workspaces. Cargo versions supporting that setting reuse
 compatible compiled dependencies there; older versions ignore it and rebuild in
 the private target directory. Explicit Cargo configuration and environment values
 take precedence over this default. You can choose another shared remote cache:

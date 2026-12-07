@@ -27,15 +27,24 @@ pub fn run(argv: Vec<String>) -> Result<i32> {
     let terminal = terminal_state(environment.get("TERM").cloned());
     let ignore = sync::read_ignore(&project.root)?;
     let local_excludes = sync::excluded_paths(&project.root, ignore.as_deref())?;
-    let base = project.config.remote.root.clone();
-    let mut worker =
-        WorkerConnection::connect(&project, &WorkerRequest::Prepare { root: base.clone() })?;
+    let mut worker = WorkerConnection::connect(
+        &project,
+        &WorkerRequest::Prepare {
+            root: project.config.remote.root.clone(),
+            project: crate::locations::project_key(&project.root),
+        },
+    )?;
     let prepared = worker.receive(None);
     drop(worker.stdin.take());
-    let WorkerResponse::Prepared { root, cache_root } = worker.finish(prepared)? else {
+    let WorkerResponse::Prepared {
+        base,
+        root,
+        cache_root,
+    } = worker.finish(prepared)?
+    else {
         bail!("unexpected response while preparing remote workspace");
     };
-    project.config.remote.root = root;
+    project.config.remote.root = Some(root);
     let mut request = prepare_invocation(&project, &cwd, &argv, &environment, terminal)?;
     request.cache_root = Some(cache_root);
     sync::upload(&project, &local_excludes)?;
@@ -55,7 +64,12 @@ pub fn run(argv: Vec<String>) -> Result<i32> {
             &project,
             &WorkerRequest::Cleanup {
                 base,
-                root: project.config.remote.root.clone(),
+                root: project
+                    .config
+                    .remote
+                    .root
+                    .clone()
+                    .context("missing prepared workspace")?,
             },
         )?;
         let response = cleanup.receive(None);
@@ -77,7 +91,7 @@ struct WorkerConnection {
 impl WorkerConnection {
     fn connect(project: &Project, request: &WorkerRequest) -> Result<Self> {
         let remote = &project.config.remote;
-        let bootstrap = format!("exec {} worker", sync::shell_quote(&remote.runner));
+        let bootstrap = format!("exec {} worker", runner_command(&remote.runner));
         let mut child = Command::new("ssh")
             .args(["-T", "--", &remote.host, &bootstrap])
             .stdin(Stdio::piped())
@@ -148,6 +162,16 @@ impl WorkerConnection {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+}
+
+fn runner_command(runner: &str) -> String {
+    match runner.strip_prefix("~/") {
+        Some(path) => format!(
+            "\"${{HOME:?remote HOME is unset}}\"/{}",
+            sync::shell_quote(path)
+        ),
+        None => sync::shell_quote(runner),
     }
 }
 
@@ -401,4 +425,40 @@ fn open_terminal_output() -> io::Result<File> {
             }
             Ok(unsafe { File::from_raw_fd(fd) })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn home_relative_runner_expands_only_remote_home_and_keeps_shell_text_literal() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home ' $(touch injected)");
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let name = "rbuild ' $(touch injected)";
+        let runner = bin.join(name);
+        fs::write(&runner, "#!/bin/sh\nprintf '%s\\n' \"$1\"\n").unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "exec {} worker",
+                runner_command(&format!("~/.local/bin/{name}"))
+            ))
+            .env("HOME", &home)
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"worker\n");
+        assert!(!temp.path().join("injected").exists());
+    }
 }

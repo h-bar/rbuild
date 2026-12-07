@@ -19,9 +19,18 @@ const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum WorkerRequest {
-    Prepare { root: String },
-    Run { request: RunRequest },
-    Cleanup { base: String, root: String },
+    Prepare {
+        root: Option<String>,
+        #[serde(default)]
+        project: String,
+    },
+    Run {
+        request: RunRequest,
+    },
+    Cleanup {
+        base: String,
+        root: String,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -66,10 +75,20 @@ pub struct TerminalSize {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum WorkerResponse {
-    Prepared { root: String, cache_root: String },
+    Prepared {
+        base: String,
+        root: String,
+        cache_root: String,
+    },
     Cleaned,
-    Finished { exit_code: i32, files: Vec<String> },
-    Error { phase: String, message: String },
+    Finished {
+        exit_code: i32,
+        files: Vec<String>,
+    },
+    Error {
+        phase: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]

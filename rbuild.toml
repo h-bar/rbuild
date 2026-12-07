@@ -1,0 +1,6 @@
+[remote]
+host = "ubuntu-dev"
+
+[env.set]
+# Keep the Linux outputs separate from the Mac client used to launch builds.
+CARGO_TARGET_DIR = "target/ubuntu-dev"

@@ -67,7 +67,7 @@ pub(crate) fn upload(project: &Project, local_excludes: &[ExcludedPath]) -> Resu
         add_rule(&mut rules, b'H', &excluded.path, excluded.directory)?;
     }
 
-    let mut command = rsync(project);
+    let mut command = rsync(project)?;
     command.arg("--delete-before");
     if !rules.is_empty() {
         command.arg("--filter=merge -");
@@ -102,7 +102,7 @@ pub(crate) fn download(project: &Project, files: &[String]) -> Result<()> {
         paths.extend_from_slice(file.as_bytes());
         paths.push(0);
     }
-    let mut command = rsync(project);
+    let mut command = rsync(project)?;
     command
         .arg("--files-from=-")
         .arg("--")
@@ -111,7 +111,7 @@ pub(crate) fn download(project: &Project, files: &[String]) -> Result<()> {
     transfer(command, &paths, "collection")
 }
 
-fn rsync(project: &Project) -> Command {
+fn rsync(project: &Project) -> Result<Command> {
     let mut command = Command::new("rsync");
     // macOS's openrsync and GNU rsync quote remote arguments differently.
     // Keep rsync's remote path fixed and quote the remote directory ourselves.
@@ -122,9 +122,19 @@ fn rsync(project: &Project) -> Command {
         .env("RBUILD_RSYNC_HOST", &project.config.remote.host)
         .env(
             "RBUILD_RSYNC_PREFIX",
-            format!("cd {} && exec", shell_quote(&project.config.remote.root)),
+            format!(
+                "cd {} && exec",
+                shell_quote(
+                    project
+                        .config
+                        .remote
+                        .root
+                        .as_deref()
+                        .context("missing prepared workspace")?
+                )
+            ),
         );
-    command
+    Ok(command)
 }
 
 fn transfer(mut command: Command, input: &[u8], phase: &str) -> Result<()> {

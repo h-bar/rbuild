@@ -28,8 +28,13 @@ pub struct ProjectConfig {
 #[serde(deny_unknown_fields)]
 pub struct RemoteConfig {
     pub host: String,
+    #[serde(default = "default_runner")]
     pub runner: String,
-    pub root: String,
+    pub root: Option<String>,
+}
+
+fn default_runner() -> String {
+    "~/.local/bin/rbuild".to_owned()
 }
 
 impl Project {
@@ -70,13 +75,23 @@ impl ProjectConfig {
             !self.remote.runner.is_empty(),
             "remote.runner must be nonempty"
         );
-        let root = Path::new(&self.remote.root);
-        ensure!(root.is_absolute(), "remote.root must be absolute");
-        ensure!(
-            lexical_absolute(root) != Path::new("/"),
-            "remote.root must be a workspace directory below /"
-        );
-        for value in [&self.remote.host, &self.remote.runner, &self.remote.root] {
+        if let Some(root) = &self.remote.root {
+            let path = Path::new(root);
+            ensure!(
+                path.is_absolute() || root.starts_with("~/"),
+                "remote.root must be absolute or start with ~/"
+            );
+            if path.is_absolute() {
+                ensure!(
+                    lexical_absolute(path) != Path::new("/"),
+                    "remote.root must be a workspace directory below /"
+                );
+            }
+        }
+        for value in [&self.remote.host, &self.remote.runner]
+            .into_iter()
+            .chain(self.remote.root.iter())
+        {
             ensure!(
                 !value.contains('\0'),
                 "remote settings cannot contain NUL bytes"
@@ -121,7 +136,17 @@ pub fn prepare_invocation(
             project.root.display()
         )
     })?;
-    let remote_root = Path::new(&project.config.remote.root);
+    let root = project
+        .config
+        .remote
+        .root
+        .as_ref()
+        .context("remote workspace has not been prepared")?;
+    let remote_root = Path::new(root);
+    ensure!(
+        remote_root.is_absolute(),
+        "remote workspace must be resolved before preparing a command"
+    );
     let remote_cwd = path_string(&join_path(remote_root, relative_cwd))?;
     let definition = definitions::find(argv);
     let defaults = definition.map(|definition| &definition.env);
@@ -160,7 +185,7 @@ pub fn prepare_invocation(
         }
     }
     Ok(RunRequest {
-        root: project.config.remote.root.clone(),
+        root: root.clone(),
         cache_root: None,
         cwd: remote_cwd,
         argv,
@@ -207,6 +232,23 @@ mod tests {
         RUSTFLAGS = 'explicit'\n\
         PWD = '/ignored'\n\
         ";
+
+    #[test]
+    fn only_the_host_is_required_and_explicit_empty_paths_are_rejected() {
+        let config: ProjectConfig = toml::from_str("[remote]\nhost='test-host'\n").unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.remote.runner, "~/.local/bin/rbuild");
+        assert!(config.remote.root.is_none());
+        for field in ["runner=''", "root=''", "root='relative'", "root='/a/..'"] {
+            let config: ProjectConfig =
+                toml::from_str(&format!("[remote]\nhost='test-host'\n{field}\n")).unwrap();
+            assert!(config.validate().is_err(), "{field}");
+        }
+        let config: ProjectConfig =
+            toml::from_str("[remote]\nhost='test-host'\nroot='~/builds'\nrunner='rbuild'\n")
+                .unwrap();
+        config.validate().unwrap();
+    }
 
     #[test]
     fn project_discovery_rejects_project_command_definitions() {

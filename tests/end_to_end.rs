@@ -59,7 +59,8 @@ record = {'argv': args, 'cwd': os.getcwd(), 'rustflags': os.getenv('RUSTFLAGS'),
           'backtrace': os.getenv('RUST_BACKTRACE'), 'base': os.getenv('RBUILD_REMOTE_BASE'),
           'inputs': sorted(str(p.relative_to(pathlib.Path.cwd())) for p in pathlib.Path.cwd().rglob('*') if p.is_file()),
           'source': pathlib.Path('source.txt').read_text(),
-          'cargo_home': os.getenv('CARGO_HOME'), 'wrapper': os.getenv('RUSTC_WRAPPER')}
+          'cargo_home': os.getenv('CARGO_HOME'), 'build_dir': os.getenv('CARGO_BUILD_BUILD_DIR'),
+          'wrapper': os.getenv('RUSTC_WRAPPER')}
 cache = pathlib.Path(os.environ['CARGO_HOME']) / 'fixture-cache'
 record['shared_cache_hit'] = cache.exists()
 cache.parent.mkdir(parents=True, exist_ok=True)
@@ -166,6 +167,70 @@ sys.stderr.buffer.write(b'native stderr\x00\xfe\n')
 
 fn toml_string(path: &Path) -> String {
     serde_json::to_string(path.to_str().unwrap()).unwrap()
+}
+
+#[test]
+fn host_only_configuration_resolves_persistent_remote_defaults_and_cleans_workspaces() {
+    let fixture = Fixture::new();
+    let bin = fixture.home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    symlink(env!("CARGO_BIN_EXE_rbuild"), bin.join("rbuild")).unwrap();
+    fs::write(
+        fixture.local.join("rbuild.toml"),
+        "[remote]\nhost='test-host'\n",
+    )
+    .unwrap();
+    let state = fixture._temp.path().join("persistent state ' literal");
+    let cache = fixture._temp.path().join("persistent cache ' literal");
+    for _ in 0..2 {
+        success(
+            &fixture
+                .command(&["cargo", "build"])
+                .env("XDG_STATE_HOME", &state)
+                .env("XDG_CACHE_HOME", &cache)
+                .output()
+                .unwrap(),
+        );
+    }
+    let recorded = fixture.invocations();
+    let first = Path::new(recorded[0]["cwd"].as_str().unwrap());
+    let second = Path::new(recorded[1]["cwd"].as_str().unwrap());
+    assert_ne!(first, second);
+    assert!(!first.exists() && !second.exists());
+    assert!(first.starts_with(state.canonicalize().unwrap()));
+    let projects: Vec<_> = fs::read_dir(state.join("rbuild/projects"))
+        .unwrap()
+        .collect();
+    assert_eq!(projects.len(), 1);
+    let key = projects[0].as_ref().unwrap().file_name();
+    let shared = cache
+        .canonicalize()
+        .unwrap()
+        .join("rbuild/projects")
+        .join(&key)
+        .join("cargo-build");
+    assert_eq!(recorded[0]["build_dir"], shared.to_str().unwrap());
+    assert_eq!(recorded[1]["build_dir"], recorded[0]["build_dir"]);
+    assert_eq!(
+        recorded[0]["cargo_home"],
+        fixture.home.join("cargo").to_str().unwrap()
+    );
+    // Unset XDG variables fall back to the remote HOME, not the client HOME or /tmp.
+    success(&fixture.run(&["cargo", "build"]));
+    assert!(
+        fixture
+            .home
+            .join(".local/state/rbuild/projects")
+            .join(&key)
+            .is_dir()
+    );
+    assert!(
+        fixture
+            .home
+            .join(".cache/rbuild/projects")
+            .join(key)
+            .is_dir()
+    );
 }
 
 fn executable(path: &Path, source: &str) {

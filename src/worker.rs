@@ -24,9 +24,8 @@ pub fn run() -> Result<()> {
     ensure!(frame.kind == REQUEST, "expected a worker request");
     let request = serde_json::from_slice(&frame.payload).context("decode worker request")?;
     let response = match request {
-        WorkerRequest::Prepare { root } => {
-            prepare(&root).unwrap_or_else(|error| error_response("prepare", error))
-        }
+        WorkerRequest::Prepare { root, project } => prepare(root.as_deref(), &project)
+            .unwrap_or_else(|error| error_response("prepare", error)),
         WorkerRequest::Run { request } => execute(&request, &mut input, &mut output),
         WorkerRequest::Cleanup { base, root } => {
             crate::workspace::remove(Path::new(&base), Path::new(&root))
@@ -38,10 +37,14 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-fn prepare(root: &str) -> Result<WorkerResponse> {
-    let root = crate::workspace::create(Path::new(root))?;
+fn prepare(root: Option<&str>, project: &str) -> Result<WorkerResponse> {
+    let locations = crate::locations::resolve(root, project, |name| std::env::var_os(name))?;
+    crate::locations::create_private(&locations.root)?;
+    let root = crate::workspace::create(&locations.root)?;
+    crate::locations::create_private(&locations.cache)?;
     Ok(WorkerResponse::Prepared {
-        cache_root: crate::paths::path_string(root.parent().unwrap().parent().unwrap())?,
+        base: crate::paths::path_string(&locations.root.canonicalize()?)?,
+        cache_root: crate::paths::path_string(&locations.cache.canonicalize()?)?,
         root: crate::paths::path_string(&root)?,
     })
 }
@@ -716,7 +719,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let alias = root.path().join("alias");
         std::os::unix::fs::symlink("/", &alias).unwrap();
-        let error = prepare(alias.to_str().unwrap()).unwrap_err();
+        let error = prepare(alias.to_str(), "").unwrap_err();
         assert_eq!(
             error.to_string(),
             "remote root cannot be the filesystem root"

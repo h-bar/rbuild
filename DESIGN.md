@@ -28,6 +28,8 @@ Command definitions ship with rbuild and apply across projects. They select coll
 
 The directory containing `rbuild.toml` is the project root. Find it by searching from the invocation directory upward. The configured remote root is a container. Atomically create a new empty workspace beneath `<remote.root>/.rbuild/invocations/run-*/` for every invocation, and map the local project root to that directory. An invocation from a subdirectory runs in the same relative subdirectory remotely.
 
+Only `remote.host` is required. The default runner is `~/.local/bin/rbuild`, with `~` expanded using the remote shell's `HOME`. The worker resolves an omitted root to `$XDG_STATE_HOME/rbuild/projects/<project-id>` and a cache directory to `$XDG_CACHE_HOME/rbuild/projects/<project-id>`, falling back to `~/.local/state` and `~/.cache` for unset, empty, or relative XDG settings. The project ID combines the canonical local checkout's basename with a stable path hash. Explicit roots, including `~/` paths, retain `<remote.root>/.rbuild` as their cache directory. Cargo retains its native `CARGO_HOME` or `~/.cargo`; no cache migration or privileged setup occurs automatically.
+
 Concurrent invocations have independent source trees and output directories. There is no build lock or workspace pool. Allocation occurs on the remote machine, so aliases and different clients cannot cause workspace reuse. Existing files at the configured remote root are not copied into an invocation. Remove a workspace only after successful execution and collection; retain failed or interrupted workspaces without reusing them.
 
 Use rsync over SSH to sync files, directory structure, executable permissions, and modification times. Sync all included files regardless of Git tracking status or `.gitignore`. Each fresh workspace reflects current source names and excludes files deleted locally. Paths excluded by `.rbuildignore` are not uploaded.
@@ -62,7 +64,7 @@ or native pnpm setting may itself install dependencies.
 
 Preserve explicit native cache settings and let each build system manage cache keys, invalidation, and concurrency. Rbuild does not copy previous outputs into new workspaces, share final target directories, or implement a generic artifact cache. An unrecognized command gets no automatic cache defaults. A newly supported tool without a safe native sharing mechanism retains its normal cache behavior.
 
-Cargo retains the remote `CARGO_HOME` registry/Git dependency cache and configured compiler wrappers. Default `CARGO_BUILD_BUILD_DIR` to `<remote.root>/.rbuild/cargo-build` only when neither the effective native environment nor Cargo configuration selects a build directory. On versions supporting this setting, Cargo manages fingerprinting, reuse, and locking of those intermediate artifacts. Older versions ignore the setting and use the private target directory. Final target directories stay private on every version. Explicit native cache settings, including a relative build directory to opt out, take precedence. Configured compiler caches such as sccache remain available. Reuse and cache contention follow the native facility's rules. Shared cache directories should use absolute paths outside invocation workspaces. No cache tool is installed automatically, and command arguments/compiler flags are not changed to manufacture cache hits.
+Cargo retains the remote `CARGO_HOME` registry/Git dependency cache and configured compiler wrappers. Default `CARGO_BUILD_BUILD_DIR` to the resolved persistent cache directory's `cargo-build` child only when neither the effective native environment nor Cargo configuration selects a build directory. On versions supporting this setting, Cargo manages fingerprinting, reuse, and locking of those intermediate artifacts. Older versions ignore the setting and use the private target directory. Final target directories stay private on every version. Explicit native cache settings, including a relative build directory to opt out, take precedence. Configured compiler caches such as sccache remain available. Reuse and cache contention follow the native facility's rules. Shared cache directories should use absolute paths outside invocation workspaces. No cache tool is installed automatically, and command arguments/compiler flags are not changed to manufacture cache hits.
 
 Known Cargo commands validate effective final target directories before execution. Those directories must resolve within the invocation workspace, including existing symlink components. Native intermediate cache settings such as Cargo's separate build directory are preserved. Relative output settings and declared absolute local project paths are supported. Config include overlays that cannot be checked are rejected. Unknown build systems receive a fresh working directory and retain their native cache configuration; their output-path semantics remain the command's responsibility.
 
@@ -129,8 +131,6 @@ Example `rbuild.toml`:
 ```toml
 [remote]
 host = "ubuntu-dev"
-runner = "/home/ubuntu/.local/bin/rbuild"
-root = "/home/ubuntu/work/shop"
 
 [env]
 forward = ["BUILD_LABEL"] # Adds to the selected command's forwarding defaults.

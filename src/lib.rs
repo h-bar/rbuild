@@ -6,6 +6,7 @@ pub mod client;
 pub mod collection;
 pub mod config;
 pub mod definitions;
+mod locations;
 pub mod paths;
 mod pnpm;
 pub mod protocol;
