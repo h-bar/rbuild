@@ -1,0 +1,61 @@
+[commands."cargo build"]
+cache = "cargo"
+path_args = ["--manifest-path", "--target-dir"]
+
+[commands."cargo build".env]
+forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR"]
+paths = ["CARGO_TARGET_DIR"]
+set = {}
+
+[commands."cargo build".cargo]
+target_dir = "target"
+default_profile = "debug"
+release_profile = "release"
+release_flags = ["--release", "-r"]
+
+[commands."cargo build".cargo.profile_dirs]
+dev = "debug"
+test = "debug"
+bench = "release"
+
+[[commands."cargo build".collect]]
+base = "cargo-output"
+patterns = ["*"]
+
+[[commands."cargo build".collect]]
+base = "cargo-workspace"
+patterns = ["Cargo.lock"]
+
+[commands."cargo check"]
+cache = "cargo"
+path_args = ["--manifest-path", "--target-dir"]
+
+[commands."cargo check".env]
+forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR"]
+paths = ["CARGO_TARGET_DIR"]
+
+[commands."cargo test"]
+cache = "cargo"
+path_args = ["--manifest-path", "--target-dir"]
+
+[commands."cargo test".env]
+forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR"]
+paths = ["CARGO_TARGET_DIR"]
+
+[commands."cargo run"]
+cache = "cargo"
+path_args = ["--manifest-path", "--target-dir"]
+
+[commands."cargo run".env]
+forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR"]
+paths = ["CARGO_TARGET_DIR"]
+
+[commands.pnpm]
+cache = "pnpm"
+path_args = ["--dir", "-C", "--lockfile-dir", "--modules-dir", "--virtual-store-dir", "--pack-destination", "--out", "--env-file"]
+
+[commands.pnpm.env]
+forward = ["CI", "NODE_ENV", "NODE_OPTIONS", "FORCE_COLOR", "NO_COLOR"]
+
+[commands.pnpm.pnpm]
+outputs = ["dist", "build", "lib", "out", ".next", ".nuxt", ".output", "coverage", "*.tgz"]

@@ -1,0 +1,206 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, ensure};
+use ignore::gitignore::GitignoreBuilder;
+use walkdir::WalkDir;
+
+use crate::config::Project;
+use crate::protocol::ExcludedPath;
+
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub(crate) fn read_ignore(root: &Path) -> Result<Option<String>> {
+    let path = root.join(".rbuildignore");
+    match fs::read_to_string(&path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+pub(crate) fn excluded_paths(root: &Path, contents: Option<&str>) -> Result<Vec<ExcludedPath>> {
+    let Some(contents) = contents else {
+        return Ok(Vec::new());
+    };
+    let mut builder = GitignoreBuilder::new(root);
+    let contents = contents.trim_start_matches('\u{feff}');
+    for (line, pattern) in contents.lines().enumerate() {
+        builder
+            .add_line(None, pattern)
+            .with_context(|| format!(".rbuildignore line {}", line + 1))?;
+    }
+    let matcher = builder.build().context("parse .rbuildignore")?;
+    if matcher.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut excluded = Vec::new();
+    let mut walk = WalkDir::new(root).min_depth(1).into_iter();
+    while let Some(entry) = walk.next() {
+        let entry = entry.with_context(|| format!("scan {}", root.display()))?;
+        let directory = entry.file_type().is_dir();
+        if matcher.matched(entry.path(), directory).is_ignore() {
+            let relative = entry.path().strip_prefix(root)?;
+            excluded.push(ExcludedPath {
+                path: relative.as_os_str().as_bytes().to_vec(),
+                directory,
+            });
+            if directory {
+                walk.skip_current_dir();
+            }
+        }
+    }
+    Ok(excluded)
+}
+
+pub(crate) fn upload(project: &Project, local_excludes: &[ExcludedPath]) -> Result<()> {
+    let mut rules = Vec::new();
+    for excluded in local_excludes {
+        add_rule(&mut rules, b'H', &excluded.path, excluded.directory)?;
+    }
+
+    let mut command = rsync(project);
+    command.arg("--delete-before");
+    if !rules.is_empty() {
+        command.arg("--filter=merge -");
+    }
+    command
+        .arg("--")
+        .arg(project.root.join(""))
+        .arg("rbuild-remote:./");
+    transfer(command, &rules, "source sync")
+}
+
+pub(crate) fn download(project: &Project, files: &[String]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    // Remote builds are independent. Only publishing to the same local checkout
+    // needs serialization, so two rsync receivers cannot interleave artifacts.
+    let destination = fs::File::open(&project.root).context("open collection destination")?;
+    loop {
+        if unsafe { libc::flock(destination.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error).context("lock local collection destination");
+        }
+    }
+    let mut paths = Vec::new();
+    for file in files {
+        validate_relative(file.as_bytes())?;
+        paths.extend_from_slice(b"./");
+        paths.extend_from_slice(file.as_bytes());
+        paths.push(0);
+    }
+    let mut command = rsync(project);
+    command
+        .arg("--files-from=-")
+        .arg("--")
+        .arg("rbuild-remote:./")
+        .arg(project.root.join(""));
+    transfer(command, &paths, "collection")
+}
+
+fn rsync(project: &Project) -> Command {
+    let mut command = Command::new("rsync");
+    // macOS's openrsync and GNU rsync quote remote arguments differently.
+    // Keep rsync's remote path fixed and quote the remote directory ourselves.
+    let remote_shell =
+        "sh -c 'shift; exec ssh -T -- \"$RBUILD_RSYNC_HOST\" \"$RBUILD_RSYNC_PREFIX $*\"' --";
+    command
+        .args(["-rlpt0", "-e", remote_shell])
+        .env("RBUILD_RSYNC_HOST", &project.config.remote.host)
+        .env(
+            "RBUILD_RSYNC_PREFIX",
+            format!("cd {} && exec", shell_quote(&project.config.remote.root)),
+        );
+    command
+}
+
+fn transfer(mut command: Command, input: &[u8], phase: &str) -> Result<()> {
+    let mut child = command
+        .stdin(if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .spawn()
+        .with_context(|| format!("start rsync for {phase}"))?;
+    let sent = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input)
+    } else {
+        Ok(())
+    };
+    let status = child
+        .wait()
+        .with_context(|| format!("wait for rsync during {phase}"))?;
+    ensure!(status.success(), "{phase} failed ({status})");
+    sent.with_context(|| format!("write rsync file list for {phase}"))
+}
+
+fn validate_relative(path: &[u8]) -> Result<()> {
+    ensure!(
+        !path.contains(&0)
+            && !path
+                .split(|byte| *byte == b'/')
+                .any(|component| matches!(component, b"" | b"." | b"..")),
+        "invalid project-relative transfer path {:?}",
+        OsStr::from_bytes(path)
+    );
+    Ok(())
+}
+
+fn add_rule(rules: &mut Vec<u8>, action: u8, path: &[u8], directory: bool) -> Result<()> {
+    validate_relative(path)?;
+    rules.extend_from_slice(&[action, b' ', b'/']);
+    let wildcard = path.iter().any(|byte| matches!(byte, b'*' | b'?' | b'['));
+    for byte in path {
+        match byte {
+            b'*' => rules.extend_from_slice(b"[*]"),
+            b'?' => rules.extend_from_slice(b"[?]"),
+            b'[' => rules.extend_from_slice(b"[[]"),
+            b'\\' if wildcard => rules.extend_from_slice(b"\\\\"),
+            _ => rules.push(*byte),
+        }
+    }
+    if directory {
+        rules.push(b'/');
+    }
+    rules.push(0);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn exclusions_apply_in_order_and_do_not_follow_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        fs::create_dir_all(path.join("a/skip")).unwrap();
+        fs::write(path.join("a/skip/keep.txt"), "").unwrap();
+        fs::write(path.join("other.txt"), "").unwrap();
+        fs::write(path.join("keep.txt"), "").unwrap();
+        symlink(path.join("a/skip"), path.join("skip")).unwrap();
+        let mut excluded =
+            excluded_paths(path, Some("*.txt\n!keep.txt\nskip/\n!a/skip/keep.txt")).unwrap();
+        excluded.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(excluded.len(), 2);
+        assert_eq!(excluded[0].path, b"a/skip");
+        assert!(excluded[0].directory);
+        assert_eq!(excluded[1].path, b"other.txt");
+        assert!(!excluded[1].directory);
+    }
+}
