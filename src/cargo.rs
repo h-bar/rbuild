@@ -1,4 +1,4 @@
-//! Cargo-specific cache configuration and native output layout resolution.
+//! Cargo-specific target defaults, cache configuration and output layout resolution.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -13,16 +13,18 @@ use crate::definitions::CargoDefinition;
 use crate::paths::{canonicalize, path_string, require_within, resolve_output};
 use crate::protocol::RunRequest;
 
+pub(crate) fn is_no_op_invocation(argv: &[String]) -> bool {
+    argv.iter()
+        .skip(1)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"))
+}
+
 pub(crate) fn prepare(
     request: &RunRequest,
     inherited: impl Fn(&str) -> Option<OsString>,
 ) -> Result<BTreeMap<String, String>> {
-    if request
-        .argv
-        .iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
-    {
+    if is_no_op_invocation(&request.argv) {
         return Ok(BTreeMap::new());
     }
     let root = canonicalize(Path::new(&request.root))?;
@@ -35,11 +37,12 @@ pub(crate) fn prepare(
             .or_else(|| inherited(name))
     };
     let options = CargoOptions::parse(&request.argv, &[]);
-    let workspace = workspace_root(&root, &cwd, options.manifest_path)?;
-    let file = project_cargo_config(&cwd, &environment)?;
-    let cli = cli_cargo_config(&cwd, &options.config)?;
+    let effective_cwd = effective_working_directory(&root, &cwd, options.chdir)?;
+    let workspace = workspace_root(&root, &effective_cwd, options.manifest_path)?;
+    let file = project_cargo_config(&effective_cwd, &environment)?;
+    let cli = cli_cargo_config(&effective_cwd, &options.config)?;
     let target = target_directory(
-        &cwd,
+        &effective_cwd,
         &workspace,
         &options,
         &environment,
@@ -49,6 +52,17 @@ pub(crate) fn prepare(
     );
     require_within(&resolve_output(&target)?, &root)
         .context("Cargo target directory must be inside this invocation's workspace; use a relative target directory")?;
+    let mut defaults = BTreeMap::new();
+    // Resolve this on the worker, after sync, so both project and remote Cargo
+    // configuration can override the client's platform without rewriting argv.
+    if options.targets.is_empty()
+        && environment("CARGO_BUILD_TARGET").is_none()
+        && file.targets.is_none()
+        && cli.targets.is_none()
+        && let Some(target) = &request.client_target
+    {
+        defaults.insert("CARGO_BUILD_TARGET".into(), target.clone());
+    }
     // Cargo owns this native intermediate cache and its locks. Explicit native
     // settings keep precedence. Older Cargo versions ignore this environment
     // option and continue to build entirely inside the fresh target directory.
@@ -56,9 +70,8 @@ pub(crate) fn prepare(
         || file.build_dir.is_some()
         || cli.build_dir.is_some()
     {
-        return Ok(BTreeMap::new());
+        return Ok(defaults);
     }
-    let mut defaults = BTreeMap::new();
     if let Some(root) = &request.cache_root {
         defaults.insert(
             "CARGO_BUILD_BUILD_DIR".into(),
@@ -75,6 +88,7 @@ pub(crate) struct Layout {
 
 #[derive(Default)]
 struct CargoOptions<'a> {
+    chdir: Option<&'a str>,
     manifest_path: Option<&'a str>,
     target_dir: Option<&'a str>,
     targets: Vec<&'a str>,
@@ -96,11 +110,13 @@ impl<'a> CargoOptions<'a> {
                 None => (arg, None),
             };
             match flag {
+                "-C" => options.chdir = assigned.or_else(|| args.next()),
                 "--manifest-path" => options.manifest_path = assigned.or_else(|| args.next()),
                 "--target-dir" => options.target_dir = assigned.or_else(|| args.next()),
                 "--profile" => options.profile = assigned.or_else(|| args.next()),
                 "--target" => options.targets.extend(assigned.or_else(|| args.next())),
                 "--config" => options.config.extend(assigned.or_else(|| args.next())),
+                _ if arg.starts_with("-C") && arg.len() > 2 => options.chdir = Some(&arg[2..]),
                 _ if release_flags.iter().any(|flag| flag == arg) => options.release = true,
                 _ => {}
             }
@@ -131,11 +147,12 @@ pub(crate) fn layout(
     definition: &CargoDefinition,
 ) -> Result<Layout> {
     let options = CargoOptions::parse(argv, &definition.release_flags);
-    let workspace = workspace_root(root, cwd, options.manifest_path)?;
-    let file_config = project_cargo_config(cwd, environment)?;
-    let cli_config = cli_cargo_config(cwd, &options.config)?;
+    let effective_cwd = effective_working_directory(root, cwd, options.chdir)?;
+    let workspace = workspace_root(root, &effective_cwd, options.manifest_path)?;
+    let file_config = project_cargo_config(&effective_cwd, environment)?;
+    let cli_config = cli_cargo_config(&effective_cwd, &options.config)?;
     let target_dir = target_directory(
-        cwd,
+        &effective_cwd,
         &workspace,
         &options,
         environment,
@@ -175,6 +192,18 @@ pub(crate) fn layout(
             .collect::<Result<_>>()?
     };
     Ok(Layout { workspace, outputs })
+}
+
+fn effective_working_directory(root: &Path, cwd: &Path, chdir: Option<&str>) -> Result<PathBuf> {
+    match chdir {
+        Some(dir) => {
+            let resolved = canonicalize(&cwd.join(dir))?;
+            require_within(&resolved, root)
+                .context("Cargo -C working directory must be inside this invocation's workspace")?;
+            Ok(resolved)
+        }
+        None => Ok(cwd.to_path_buf()),
+    }
 }
 
 fn target_directory(

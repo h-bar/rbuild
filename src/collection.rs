@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use glob::{MatchOptions, Pattern};
 
 use crate::definitions::{self, CollectionBase};
-use crate::paths::{canonicalize, path_string, require_within};
+use crate::paths::{canonicalize, path_string, require_within, validate_collected_path};
 use crate::protocol::RunRequest;
 
 pub fn collect(request: &RunRequest) -> Result<Vec<String>> {
@@ -22,6 +22,9 @@ fn collect_with_environment(
     };
     if let Some(pnpm) = &definition.pnpm {
         return crate::pnpm::collect(request, pnpm);
+    }
+    if definition.cargo.is_some() && crate::cargo::is_no_op_invocation(&request.argv) {
+        return Ok(Vec::new());
     }
     if definition.collect.is_empty() {
         return Ok(Vec::new());
@@ -94,8 +97,7 @@ fn expand_pattern(
     );
     for path in paths {
         let path = path?;
-        require_within(&canonicalize(&path)?, root)?;
-        files.insert(path_string(path.strip_prefix(root)?)?);
+        files.insert(validate_collected_path(root, &path)?);
     }
     Ok(())
 }
@@ -119,6 +121,7 @@ mod tests {
         RunRequest {
             root: path_string(root).unwrap(),
             cache_root: None,
+            client_target: None,
             cwd: path_string(cwd).unwrap(),
             argv: args.iter().map(ToString::to_string).collect(),
             env: BTreeMap::new(),
@@ -172,6 +175,18 @@ mod tests {
                 *expected
             );
         }
+        assert_eq!(
+            collect_with_environment(
+                &request(
+                    &root,
+                    &root,
+                    &["cargo", "-C", "workspace/crates/api", "build"]
+                ),
+                |_| None
+            )
+            .unwrap(),
+            debug
+        );
     }
 
     #[test]
@@ -292,7 +307,13 @@ mod tests {
 
     #[test]
     fn non_build_commands_need_no_collection_workspace() {
-        for argv in [&["record", "build"][..], &["cargo", "t"][..]] {
+        for argv in [
+            &["record", "build"][..],
+            &["cargo", "t"][..],
+            &["cargo", "build", "--help"][..],
+            &["cargo", "build", "-h"][..],
+            &["cargo", "-V", "build"][..],
+        ] {
             let request = request(Path::new("/absent"), Path::new("/absent"), argv);
             assert!(
                 collect_with_environment(&request, |_| None)

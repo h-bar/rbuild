@@ -27,24 +27,20 @@ pub fn run(argv: Vec<String>) -> Result<i32> {
     let terminal = terminal_state(environment.get("TERM").cloned());
     let ignore = sync::read_ignore(&project.root)?;
     let local_excludes = sync::excluded_paths(&project.root, ignore.as_deref())?;
-    let mut worker = WorkerConnection::connect(
-        &project,
-        &WorkerRequest::Prepare {
-            root: project.config.remote.root.clone(),
-            project: crate::locations::project_key(&project.root),
-        },
-    )?;
-    let prepared = worker.receive(None);
-    drop(worker.stdin.take());
+
+    let mut worker = WorkerConnection::connect(&project)?;
     let WorkerResponse::Prepared {
         base,
         root,
         cache_root,
-    } = worker.finish(prepared)?
+    } = worker.request(&WorkerRequest::Prepare {
+        root: project.config.remote.root.clone(),
+        project: crate::locations::project_key(&project.root),
+    })?
     else {
         bail!("unexpected response while preparing remote workspace");
     };
-    project.config.remote.root = Some(root);
+    project.config.remote.root = Some(root.clone());
     let mut request = prepare_invocation(&project, &cwd, &argv, &environment, terminal)?;
     request.cache_root = Some(cache_root);
     sync::upload(&project, &local_excludes)?;
@@ -53,32 +49,21 @@ pub fn run(argv: Vec<String>) -> Result<i32> {
     request.terminal.rows = rows;
     request.terminal.cols = cols;
     let terminal = request.terminal.clone();
-    let mut worker = WorkerConnection::connect(&project, &WorkerRequest::Run { request })?;
-    let finished = run_command(&mut worker, &terminal)?;
-    let WorkerResponse::Finished { exit_code, files } = finished else {
+    worker.send(&WorkerRequest::Run { request })?;
+    let WorkerResponse::Finished { exit_code, files } = run_command(&mut worker, &terminal)? else {
         bail!("unexpected response after remote command");
     };
     if exit_code == 0 {
         sync::download(&project, &files)?;
-        let mut cleanup = WorkerConnection::connect(
-            &project,
-            &WorkerRequest::Cleanup {
-                base,
-                root: project
-                    .config
-                    .remote
-                    .root
-                    .clone()
-                    .context("missing prepared workspace")?,
-            },
-        )?;
-        let response = cleanup.receive(None);
-        drop(cleanup.stdin.take());
         ensure!(
-            matches!(cleanup.finish(response)?, WorkerResponse::Cleaned),
+            matches!(
+                worker.request(&WorkerRequest::Cleanup { base, root })?,
+                WorkerResponse::Cleaned
+            ),
             "unexpected response while removing completed workspace"
         );
     }
+    worker.close()?;
     Ok(exit_code)
 }
 
@@ -89,7 +74,7 @@ struct WorkerConnection {
 }
 
 impl WorkerConnection {
-    fn connect(project: &Project, request: &WorkerRequest) -> Result<Self> {
+    fn connect(project: &Project) -> Result<Self> {
         let remote = &project.config.remote;
         let bootstrap = format!("exec {} worker", runner_command(&remote.runner));
         let mut child = Command::new("ssh")
@@ -98,19 +83,33 @@ impl WorkerConnection {
             .stdout(Stdio::piped())
             .spawn()
             .with_context(|| format!("start SSH connection to {}", remote.host))?;
-        let mut connection = Self {
+        Ok(Self {
             stdin: child.stdin.take(),
             stdout: child.stdout.take().expect("piped SSH stdout"),
             child,
-        };
+        })
+    }
+
+    fn send(&mut self, request: &WorkerRequest) -> Result<()> {
         let payload = serde_json::to_vec(request)?;
         write_frame(
-            connection.stdin.as_mut().expect("piped SSH stdin"),
+            self.stdin.as_mut().context("worker input is closed")?,
             REQUEST,
             &payload,
         )
-        .context("send request to remote worker")?;
-        Ok(connection)
+        .context("send request to remote worker")
+    }
+
+    fn request(&mut self, request: &WorkerRequest) -> Result<WorkerResponse> {
+        self.send(request)?;
+        Self::check(self.receive(None)?)
+    }
+
+    fn check(response: WorkerResponse) -> Result<WorkerResponse> {
+        if let WorkerResponse::Error { phase, message } = response {
+            bail!("{phase}: {message}");
+        }
+        Ok(response)
     }
 
     fn receive(&mut self, credit: Option<&InputCredit>) -> Result<WorkerResponse> {
@@ -147,14 +146,11 @@ impl WorkerConnection {
         bail!("SSH connection closed before the remote worker responded")
     }
 
-    fn finish(&mut self, response: Result<WorkerResponse>) -> Result<WorkerResponse> {
-        let response = response?;
+    fn close(mut self) -> Result<()> {
+        drop(self.stdin.take());
         let status = self.child.wait().context("wait for SSH connection")?;
-        if let WorkerResponse::Error { phase, message } = response {
-            bail!("{phase}: {message}");
-        }
         ensure!(status.success(), "SSH connection failed ({status})");
-        Ok(response)
+        Ok(())
     }
 
     fn terminate(&mut self) {
@@ -186,9 +182,8 @@ fn run_command(worker: &mut WorkerConnection, terminal: &TerminalState) -> Resul
         .context("read remote worker startup")?
         .context("SSH connection closed before the remote worker started the command")?;
     if start.kind == RESPONSE {
-        drop(worker.stdin.take());
-        let response = serde_json::from_slice(&start.payload).context("decode worker response");
-        return worker.finish(response);
+        let response = serde_json::from_slice(&start.payload).context("decode worker response")?;
+        return WorkerConnection::check(response);
     }
     ensure!(
         start.kind == STDIN_CREDIT,
@@ -203,7 +198,7 @@ fn run_command(worker: &mut WorkerConnection, terminal: &TerminalState) -> Resul
     let signal_handle = signals.handle();
     let raw = terminal.stdin_tty.then(RawTerminal::new).transpose()?;
     let writer = Mutex::new(worker.stdin.take().expect("piped SSH stdin"));
-    thread::scope(|scope| {
+    let response = thread::scope(|scope| {
         let input = scope.spawn(|| forward_input(&writer, &credit));
         let control = scope.spawn(|| forward_signals(&writer, &mut signals, raw.as_ref()));
         let response = worker.receive(Some(&credit));
@@ -212,11 +207,12 @@ fn run_command(worker: &mut WorkerConnection, terminal: &TerminalState) -> Resul
         if response.is_err() {
             worker.terminate();
         }
-        let response = worker.finish(response);
         input.join().expect("stdin relay");
         control.join().expect("signal relay");
         response
-    })
+    });
+    worker.stdin = Some(writer.into_inner().expect("SSH input lock"));
+    WorkerConnection::check(response?)
 }
 
 struct InputCredit {
@@ -295,7 +291,10 @@ fn forward_input(writer: &Mutex<ChildStdin>, credit: &InputCredit) {
         };
         if count < 0
             && ready >= 0
-            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+            && matches!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            )
         {
             continue;
         }

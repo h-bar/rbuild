@@ -42,9 +42,20 @@ while args and args[0] in ('-T', '--'):
     args.pop(0)
 if not args or args.pop(0) != 'test-host':
     sys.exit('unexpected fake SSH destination')
-env = os.environ.copy()
-for name in ('RUSTFLAGS', 'CARGO_TARGET_DIR', 'BUILD_LABEL', 'EMPTY_VALUE', 'RUST_BACKTRACE'):
-    env.pop(name, None)
+if os.environ.get('RBUILD_TEST_SSH_LOG'):
+    with open(os.environ['RBUILD_TEST_SSH_LOG'], 'a') as log:
+        log.write(' '.join(args) + '\n')
+allowed = {
+    'PATH', 'HOME', 'CARGO_HOME', 'RUSTUP_HOME', 'RUSTC_WRAPPER',
+    'TMPDIR', 'LANG', 'LC_ALL', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+}
+env = {
+    k: v for k, v in os.environ.items()
+    if k in allowed or k.startswith('RBUILD_TEST_')
+}
+for k, v in os.environ.items():
+    if k.startswith('RBUILD_REMOTE_ENV_'):
+        env[k[len('RBUILD_REMOTE_ENV_'):]] = v
 env['RBUILD_REMOTE_BASE'] = 'remote-default'
 os.execve('/bin/sh', ['sh', '-c', ' '.join(args)], env)
 "#,
@@ -54,13 +65,32 @@ os.execve('/bin/sh', ['sh', '-c', ' '.join(args)], env)
             r#"#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 args = sys.argv[1:]
+if '--help' in args or '-h' in args or '--version' in args or '-V' in args:
+    sys.stdout.buffer.write(b'cargo help output\n')
+    sys.exit(0)
+chdir = None
+i = 0
+while i < len(args):
+    arg = args[i]
+    if arg == '--':
+        break
+    if arg == '-C' and i + 1 < len(args):
+        chdir = args[i + 1]
+        i += 2
+        continue
+    if arg.startswith('-C') and len(arg) > 2:
+        chdir = arg[2:]
+    i += 1
+if chdir:
+    os.chdir(chdir)
 record = {'argv': args, 'cwd': os.getcwd(), 'rustflags': os.getenv('RUSTFLAGS'),
           'label': os.getenv('BUILD_LABEL'), 'empty': os.getenv('EMPTY_VALUE'),
           'backtrace': os.getenv('RUST_BACKTRACE'), 'base': os.getenv('RBUILD_REMOTE_BASE'),
+          'unforwarded': os.getenv('UNFORWARDED_SECRET'),
           'inputs': sorted(str(p.relative_to(pathlib.Path.cwd())) for p in pathlib.Path.cwd().rglob('*') if p.is_file()),
-          'source': pathlib.Path('source.txt').read_text(),
+          'source': pathlib.Path('source.txt').read_text() if pathlib.Path('source.txt').exists() else None,
           'cargo_home': os.getenv('CARGO_HOME'), 'build_dir': os.getenv('CARGO_BUILD_BUILD_DIR'),
-          'wrapper': os.getenv('RUSTC_WRAPPER')}
+          'wrapper': os.getenv('RUSTC_WRAPPER'), 'build_target': os.getenv('CARGO_BUILD_TARGET')}
 cache = pathlib.Path(os.environ['CARGO_HOME']) / 'fixture-cache'
 record['shared_cache_hit'] = cache.exists()
 cache.parent.mkdir(parents=True, exist_ok=True)
@@ -69,7 +99,10 @@ with open(os.environ['RBUILD_TEST_AUDIT'], 'a') as f:
     f.write(json.dumps(record) + '\n')
 if os.environ.get('RBUILD_TEST_GATE'):
     gate = pathlib.Path(os.environ['RBUILD_TEST_GATE'])
-    (gate / os.environ['BUILD_LABEL']).write_text(os.getcwd())
+    marker = gate / os.environ['BUILD_LABEL']
+    tmp = gate / (os.environ['BUILD_LABEL'] + '.part')
+    tmp.write_text(os.getcwd())
+    tmp.replace(marker)
     deadline = time.monotonic() + 15
     while not (gate / 'release').exists():
         if time.monotonic() > deadline: sys.exit('concurrent invocation did not start')
@@ -77,16 +110,29 @@ if os.environ.get('RBUILD_TEST_GATE'):
 if os.environ.get('RBUILD_TEST_FAIL'):
     sys.stderr.buffer.write(b'failure from native command\n')
     sys.exit(37)
+if 'check' in args or 'c' in args:
+    sys.exit(0)
 root = pathlib.Path.cwd()
 while not (root / 'Cargo.toml').exists():
     root = root.parent
-target = os.getenv('CARGO_TARGET_DIR', str(root / 'target'))
+target = os.getenv('CARGO_TARGET_DIR') or os.getenv('CARGO_BUILD_TARGET_DIR') or str(root / 'target')
+triple = os.getenv('CARGO_BUILD_TARGET')
+release = False
 for i, arg in enumerate(args):
+    if arg == '--': break
+    if arg == '--target': triple = args[i + 1]
+    if arg.startswith('--target='): triple = arg.split('=', 1)[1]
     if arg == '--target-dir': target = args[i + 1]
     if arg.startswith('--target-dir='): target = arg.split('=', 1)[1]
-profile = 'release' if '--release' in args or '-r' in args else 'debug'
-out = pathlib.Path(target) / profile
+    if arg in ('--release', '-r') or (arg.startswith('-') and not arg.startswith('--') and arg[1:].isalpha() and 'r' in arg[1:]):
+        release = True
+profile = 'release' if release else 'debug'
+out = pathlib.Path(target)
+if triple: out = out / triple
+out = out / profile
 (out / 'deps').mkdir(parents=True, exist_ok=True)
+if os.environ.get('RBUILD_TEST_ESCAPE_LINK'):
+    (out / 'deps' / 'escape').symlink_to(os.environ['RBUILD_TEST_ESCAPE_LINK'])
 binary = out / 'api'
 if not binary.exists():
     binary.write_bytes(os.environ['BUILD_LABEL'].encode() if os.environ.get('RBUILD_TEST_GATE') else cache.read_bytes())
@@ -150,6 +196,13 @@ sys.stderr.buffer.write(b'native stderr\x00\xfe\n')
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
+    }
+
+    fn target(&self, path: &str) -> PathBuf {
+        self.local
+            .join("target")
+            .join(env!("RBUILD_TARGET"))
+            .join(path)
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -263,19 +316,20 @@ fn executes_once_preserves_environment_and_collects_broad_outputs() {
     assert_eq!(calls[0]["empty"], "");
     assert_eq!(calls[0]["backtrace"], "project-value");
     assert_eq!(calls[0]["base"], "remote-default");
+    assert_eq!(calls[0]["build_target"], env!("RBUILD_TARGET"));
     assert_eq!(
-        fs::read(fixture.local.join("target/debug/api")).unwrap(),
+        fs::read(fixture.target("debug/api")).unwrap(),
         b"collected executable\x00\xff"
     );
     assert_ne!(
-        fs::metadata(fixture.local.join("target/debug/api"))
+        fs::metadata(fixture.target("debug/api"))
             .unwrap()
             .permissions()
             .mode()
             & 0o111,
         0
     );
-    assert!(fixture.local.join("target/debug/deps/extra-cache").exists());
+    assert!(fixture.target("debug/deps/extra-cache").exists());
     assert!(fixture.local.join("Cargo.lock").exists());
     assert!(
         calls[0]["inputs"]
@@ -287,6 +341,102 @@ fn executes_once_preserves_environment_and_collects_broad_outputs() {
         !Path::new(calls[0]["cwd"].as_str().unwrap()).exists(),
         "completed workspaces are removed after collection"
     );
+}
+
+#[test]
+fn explicit_target_flags_and_forwarded_environment_select_collected_outputs() {
+    let target = "x86_64-unknown-linux-musl";
+    for args in [
+        vec!["cargo", "build", "--target", target],
+        vec!["cargo", "build", "--target=x86_64-unknown-linux-musl"],
+        vec!["cargo", "build"],
+    ] {
+        let fixture = Fixture::new();
+        let mut command = fixture.command(&args);
+        if args.len() == 2 {
+            command.env("CARGO_BUILD_TARGET", target);
+        }
+        success(&command.output().unwrap());
+        assert!(
+            fixture
+                .local
+                .join("target")
+                .join(target)
+                .join("debug/api")
+                .exists()
+        );
+        assert_eq!(
+            fixture.invocations()[0]["argv"],
+            serde_json::json!(&args[1..])
+        );
+    }
+}
+
+#[test]
+fn worker_builds_and_collects_for_a_different_client_platform() {
+    use rbuild::protocol::{
+        REQUEST, RESPONSE, RunRequest, TerminalState, WorkerRequest, WorkerResponse, read_frame,
+        write_frame,
+    };
+    use std::collections::BTreeMap;
+
+    let fixture = Fixture::new();
+    let target = if env!("RBUILD_TARGET") == "aarch64-apple-darwin" {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "aarch64-apple-darwin"
+    };
+    let root = fixture
+        .local
+        .canonicalize()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let request = WorkerRequest::Run {
+        request: RunRequest {
+            root: root.clone(),
+            cwd: root,
+            cache_root: None,
+            client_target: Some(target.into()),
+            argv: vec!["cargo".into(), "build".into()],
+            env: BTreeMap::new(),
+            terminal: TerminalState::default(),
+        },
+    };
+    let mut child = fixture
+        .command(&["worker"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut worker_stdin = child.stdin.take().unwrap();
+    let mut worker_stdout = child.stdout.take().unwrap();
+    write_frame(
+        &mut worker_stdin,
+        REQUEST,
+        &serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+    let mut finished = false;
+    while let Some(frame) = read_frame(&mut worker_stdout).unwrap() {
+        if frame.kind == RESPONSE {
+            let response: WorkerResponse = serde_json::from_slice(&frame.payload).unwrap();
+            let WorkerResponse::Finished { exit_code, files } = response else {
+                panic!("unexpected worker response: {response:?}");
+            };
+            assert_eq!(exit_code, 0);
+            assert!(files.contains(&format!("target/{target}/debug/api")));
+            finished = true;
+            break;
+        }
+    }
+    drop(worker_stdin);
+    let output = child.wait_with_output().unwrap();
+    success(&output);
+    assert!(finished);
+    assert_eq!(fixture.invocations()[0]["build_target"], target);
 }
 
 #[test]
@@ -304,12 +454,8 @@ fn fresh_invocations_sync_current_inputs_and_reuse_only_shared_native_caches() {
     .unwrap();
     fs::write(fixture.local.join("source.txt"), "new source").unwrap();
     fs::remove_file(fixture.local.join("gitignored-input.txt")).unwrap();
-    fs::remove_file(fixture.local.join("target/debug/api")).unwrap();
-    fs::write(
-        fixture.local.join("target/debug/unrelated-local"),
-        "keep locally",
-    )
-    .unwrap();
+    fs::remove_file(fixture.target("debug/api")).unwrap();
+    fs::write(fixture.target("debug/unrelated-local"), "keep locally").unwrap();
     success(&fixture.run(&["cargo", "build"]));
     let calls = fixture.invocations();
     assert_ne!(calls[0]["cwd"], calls[1]["cwd"]);
@@ -319,10 +465,10 @@ fn fresh_invocations_sync_current_inputs_and_reuse_only_shared_native_caches() {
     let inputs = calls[1]["inputs"].as_array().unwrap();
     assert!(inputs.contains(&serde_json::json!("renamed.txt")));
     for absent in [
-        "gitignored-input.txt",
-        "ignored/local-only",
-        "target/debug/api",
-        "target/debug/unrelated-local",
+        "gitignored-input.txt".to_owned(),
+        "ignored/local-only".to_owned(),
+        format!("target/{}/debug/api", env!("RBUILD_TARGET")),
+        format!("target/{}/debug/unrelated-local", env!("RBUILD_TARGET")),
     ] {
         assert!(
             !inputs.contains(&serde_json::json!(absent)),
@@ -334,9 +480,9 @@ fn fresh_invocations_sync_current_inputs_and_reuse_only_shared_native_caches() {
         fs::read_to_string(fixture.remote.join("node_modules/remote-only")).unwrap(),
         "keep"
     );
-    assert!(fixture.local.join("target/debug/api").exists());
+    assert!(fixture.target("debug/api").exists());
     assert_eq!(
-        fs::read_to_string(fixture.local.join("target/debug/unrelated-local")).unwrap(),
+        fs::read_to_string(fixture.target("debug/unrelated-local")).unwrap(),
         "keep locally"
     );
 }
@@ -345,8 +491,8 @@ fn fresh_invocations_sync_current_inputs_and_reuse_only_shared_native_caches() {
 fn release_selection_does_not_change_argument_order() {
     let fixture = Fixture::new();
     success(&fixture.run(&["cargo", "build", "--bin", "api", "--release"]));
-    assert!(fixture.local.join("target/release/api").exists());
-    assert!(!fixture.local.join("target/debug/api").exists());
+    assert!(fixture.target("release/api").exists());
+    assert!(!fixture.target("debug/api").exists());
     assert_eq!(
         fixture.invocations()[0]["argv"],
         serde_json::json!(["build", "--bin", "api", "--release"])
@@ -367,7 +513,12 @@ fn absolute_declared_paths_map_without_shell_expansion() {
         target.to_str().unwrap(),
     ]);
     success(&output);
-    assert!(target.join("debug/api").exists());
+    assert!(
+        target
+            .join(env!("RBUILD_TARGET"))
+            .join("debug/api")
+            .exists()
+    );
     let args = fixture.invocations()[0]["argv"].as_array().unwrap().clone();
     assert_eq!(
         args[2],
@@ -388,8 +539,8 @@ fn absolute_declared_paths_map_without_shell_expansion() {
 #[test]
 fn command_failure_preserves_status_and_skips_collection() {
     let fixture = Fixture::new();
-    fs::create_dir_all(fixture.local.join("target/debug")).unwrap();
-    fs::write(fixture.local.join("target/debug/api"), "previous result").unwrap();
+    fs::create_dir_all(fixture.target("debug")).unwrap();
+    fs::write(fixture.target("debug/api"), "previous result").unwrap();
     let output = fixture
         .command(&["cargo", "build"])
         .env("RBUILD_TEST_FAIL", "1")
@@ -398,7 +549,7 @@ fn command_failure_preserves_status_and_skips_collection() {
     assert_eq!(output.status.code(), Some(37));
     assert_eq!(output.stderr, b"failure from native command\n");
     assert_eq!(
-        fs::read_to_string(fixture.local.join("target/debug/api")).unwrap(),
+        fs::read_to_string(fixture.target("debug/api")).unwrap(),
         "previous result"
     );
     assert_eq!(fixture.invocations().len(), 1);
@@ -565,14 +716,8 @@ fn concurrent_invocations_through_remote_aliases_keep_sources_and_targets_separa
     fs::write(gate.join("release"), "").unwrap();
     success(&a.wait_with_output().unwrap());
     success(&b.wait_with_output().unwrap());
-    assert_eq!(
-        fs::read(first.local.join("target/debug/api")).unwrap(),
-        b"first"
-    );
-    assert_eq!(
-        fs::read(second.local.join("target/debug/api")).unwrap(),
-        b"second"
-    );
+    assert_eq!(fs::read(first.target("debug/api")).unwrap(), b"first");
+    assert_eq!(fs::read(second.target("debug/api")).unwrap(), b"second");
     assert!(!root_a.exists());
     assert!(!root_b.exists());
 }
@@ -685,7 +830,7 @@ exec "$@"
         .to_owned();
     assert!(!Path::new(&first_cwd).exists());
     assert_eq!(
-        Command::new(fixture.local.join("target/debug/api"))
+        Command::new(fixture.target("debug/api"))
             .output()
             .unwrap()
             .stdout,
@@ -696,11 +841,18 @@ exec "$@"
     fs::rename(&dependency, dependency.with_file_name("unavailable-origin")).unwrap();
     fs::remove_dir_all(fixture.local.join("target")).unwrap();
     fs::write(&fixture.audit, "").unwrap();
+    let main_rs = fixture.local.join("src/main.rs");
     fs::write(
-        fixture.local.join("src/main.rs"),
+        &main_rs,
         "fn main() { println!(\"second {}\", cached_dep::value()); }\n",
     )
     .unwrap();
+    // Simulate the local client's clock lagging behind the remote worker's clock
+    // by 10 seconds to ensure upload timestamps never poison Cargo's build-dir cache.
+    fs::File::open(&main_rs)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10))
+        .unwrap();
     success(&native(&["cargo", "build", "--offline"], "-D warnings"));
     assert_eq!(
         fs::read_to_string(&compiles).unwrap(),
@@ -716,7 +868,7 @@ exec "$@"
     assert_ne!(first_cwd, second_cwd);
     assert!(!Path::new(&second_cwd).exists());
     assert_eq!(
-        Command::new(fixture.local.join("target/debug/api"))
+        Command::new(fixture.target("debug/api"))
             .output()
             .unwrap()
             .stdout,
@@ -735,7 +887,7 @@ exec "$@"
             "compiled\ncompiled\n"
         );
         assert_eq!(
-            Command::new(fixture.local.join("target/debug/api"))
+            Command::new(fixture.target("debug/api"))
                 .output()
                 .unwrap()
                 .stdout,
@@ -921,6 +1073,7 @@ impl TarballServer {
             while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                             .unwrap();
@@ -1140,4 +1293,185 @@ if (process.env.RBUILD_TEST_GATE) {
             .iter()
             .all(|workspace| !Path::new(workspace).exists())
     );
+}
+
+#[test]
+fn session_reuses_one_worker_connection_and_kills_remote_process_group_on_client_kill() {
+    let fixture = Fixture::new();
+    let ssh_log = fixture._temp.path().join("ssh.log");
+    success(
+        &fixture
+            .command(&["cargo", "build"])
+            .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+            .output()
+            .unwrap(),
+    );
+    let connections: Vec<_> = fs::read_to_string(&ssh_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    // 1 persistent worker control connection + 1 rsync upload + 1 rsync download.
+    assert_eq!(connections.len(), 3, "{connections:?}");
+    assert_eq!(
+        connections
+            .iter()
+            .filter(|line| line.contains(" worker"))
+            .count(),
+        1
+    );
+
+    fs::write(&ssh_log, "").unwrap();
+    success(
+        &fixture
+            .command(&["cargo", "check"])
+            .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+            .output()
+            .unwrap(),
+    );
+    let check_connections: Vec<_> = fs::read_to_string(&ssh_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(check_connections.len(), 2, "{check_connections:?}");
+
+    // Killing the local client abruptly must tear down the remote process group.
+    let pid_file = fixture._temp.path().join("orphan.pid");
+    executable(
+        &fixture.bin.join("spawn-grandchild"),
+        r#"#!/bin/sh
+trap '' TERM HUP
+/bin/sleep 60 &
+printf '%s\n' "$!" > "$1"
+wait
+"#,
+    );
+    let mut child = fixture
+        .command(&["--", "spawn-grandchild", pid_file.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !pid_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "remote grandchild did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let grandchild: libc::pid_t = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(grandchild, 0) }, 0);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while unsafe { libc::kill(grandchild, 0) } == 0 {
+        if std::time::Instant::now() > stop_deadline {
+            let _ = unsafe { libc::kill(grandchild, libc::SIGKILL) };
+            panic!("remote grandchild survived client disconnection");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn auto_prunes_older_failed_workspaces_while_skipping_active_builds() {
+    let fixture = Fixture::new();
+    let gate = fixture._temp.path().join("prune-gate");
+    fs::create_dir(&gate).unwrap();
+    let active = fixture
+        .command(&["cargo", "build"])
+        .env("BUILD_LABEL", "active-run")
+        .env("RBUILD_TEST_GATE", &gate)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !gate.join("active-run").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "gated build did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let active_workspace = PathBuf::from(fs::read_to_string(gate.join("active-run")).unwrap());
+
+    for _ in 0..7 {
+        let failed = fixture
+            .command(&["cargo", "build"])
+            .env("RBUILD_TEST_FAIL", "1")
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(37));
+    }
+    success(&fixture.run(&["cargo", "check"]));
+
+    let invocations_dir = fixture.remote.join(".rbuild/invocations");
+    let remaining = || -> Vec<PathBuf> {
+        fs::read_dir(&invocations_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().canonicalize().unwrap())
+            .collect()
+    };
+    // 1 live locked workspace + 5 most recent retained failures.
+    let dirs = remaining();
+    assert_eq!(dirs.len(), 6, "{dirs:?}");
+    assert!(active_workspace.is_dir());
+
+    fs::write(gate.join("release"), "").unwrap();
+    success(&active.wait_with_output().unwrap());
+    assert_eq!(remaining().len(), 5);
+}
+
+#[test]
+fn cargo_supports_help_chdir_and_nested_symlink_rejection() {
+    let fixture = Fixture::new();
+    let subcrate = fixture.local.join("nested/subcrate");
+    fs::create_dir_all(&subcrate).unwrap();
+    fs::write(
+        subcrate.join("Cargo.toml"),
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(subcrate.join("source.txt"), "nested crate").unwrap();
+
+    // `cargo build --help` exits 0 without building outputs and skips collection.
+    let help = fixture.run(&["cargo", "build", "--help"]);
+    success(&help);
+    assert_eq!(help.stdout, b"cargo help output\n");
+
+    // `-C <abs_local_path>` and `CARGO_BUILD_TARGET_DIR` map and collect release outputs,
+    // while unforwarded local variables never leak through fake SSH.
+    let custom_target = subcrate.join("target-alt");
+    let build = fixture
+        .command(&["cargo", "-C", subcrate.to_str().unwrap(), "build", "-r"])
+        .env("UNFORWARDED_SECRET", "must-not-leak")
+        .env("CARGO_BUILD_TARGET_DIR", &custom_target)
+        .output()
+        .unwrap();
+    success(&build);
+    assert!(
+        custom_target
+            .join(env!("RBUILD_TARGET"))
+            .join("release/api")
+            .is_file()
+    );
+    assert!(subcrate.join("Cargo.lock").is_file());
+    let last = fixture.invocations().pop().unwrap();
+    assert!(last["unforwarded"].is_null());
+
+    // Escaping symlinks nested inside a collected directory fail collection.
+    let outside = fixture._temp.path().join("outside-secret");
+    fs::write(&outside, "secret").unwrap();
+    let escaped = fixture
+        .command(&["cargo", "build"])
+        .env("RBUILD_TEST_ESCAPE_LINK", &outside)
+        .output()
+        .unwrap();
+    assert!(!escaped.status.success());
+    let stderr = String::from_utf8_lossy(&escaped.stderr);
+    assert!(stderr.contains("outside the project root"), "{stderr}");
 }

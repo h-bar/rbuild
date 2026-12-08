@@ -2,5 +2,5 @@
 host = "ubuntu-dev"
 
 [env.set]
-# Keep the Linux outputs separate from the Mac client used to launch builds.
+# Keep remote outputs separate from the local client used to launch builds.
 CARGO_TARGET_DIR = "target/ubuntu-dev"

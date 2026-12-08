@@ -3,7 +3,7 @@ use crate::protocol::{
     STDIN_EOF, STDOUT, TTY, TerminalSize, TerminalState, WorkerRequest, WorkerResponse, read_frame,
     write_frame,
 };
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -12,6 +12,8 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr;
+use std::thread;
+use std::time::Duration;
 
 const INITIAL_STDIN_CREDIT: u32 = 64 * 1024;
 const MAX_PENDING_STDIN: usize = 1024 * 1024;
@@ -20,33 +22,51 @@ pub fn run() -> Result<()> {
     // The transport is a pipe. Reading it directly also lets poll see all pending input.
     let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut output = io::stdout().lock();
-    let frame = read_frame(&mut input)?.context("worker input closed before a request")?;
-    ensure!(frame.kind == REQUEST, "expected a worker request");
-    let request = serde_json::from_slice(&frame.payload).context("decode worker request")?;
-    let response = match request {
-        WorkerRequest::Prepare { root, project } => prepare(root.as_deref(), &project)
-            .unwrap_or_else(|error| error_response("prepare", error)),
-        WorkerRequest::Run { request } => execute(&request, &mut input, &mut output),
-        WorkerRequest::Cleanup { base, root } => {
-            crate::workspace::remove(Path::new(&base), Path::new(&root))
-                .map(|()| WorkerResponse::Cleaned)
-                .unwrap_or_else(|error| error_response("cleanup", error))
-        }
-    };
-    write_frame(&mut output, RESPONSE, &serde_json::to_vec(&response)?)?;
+    let mut _lock = None;
+    let mut handled = false;
+    while let Some(frame) = read_frame(&mut input)? {
+        handled = true;
+        ensure!(frame.kind == REQUEST, "expected a worker request");
+        let request = serde_json::from_slice(&frame.payload).context("decode worker request")?;
+        let response = match request {
+            WorkerRequest::Prepare { root, project } => match prepare(root.as_deref(), &project) {
+                Ok((response, lock)) => {
+                    _lock = Some(lock);
+                    response
+                }
+                Err(error) => error_response("prepare", error),
+            },
+            WorkerRequest::Run { request } => execute(&request, &mut input, &mut output),
+            WorkerRequest::Cleanup { base, root } => {
+                let result = crate::workspace::remove(Path::new(&base), Path::new(&root));
+                _lock = None;
+                result
+                    .map(|()| WorkerResponse::Cleaned)
+                    .unwrap_or_else(|error| error_response("cleanup", error))
+            }
+        };
+        write_frame(&mut output, RESPONSE, &serde_json::to_vec(&response)?)?;
+    }
+    ensure!(handled, "worker input closed before a request");
     Ok(())
 }
 
-fn prepare(root: Option<&str>, project: &str) -> Result<WorkerResponse> {
+fn prepare(
+    root: Option<&str>,
+    project: &str,
+) -> Result<(WorkerResponse, crate::workspace::WorkspaceLock)> {
     let locations = crate::locations::resolve(root, project, |name| std::env::var_os(name))?;
     crate::locations::create_private(&locations.root)?;
-    let root = crate::workspace::create(&locations.root)?;
+    let (root, lock) = crate::workspace::create(&locations.root)?;
     crate::locations::create_private(&locations.cache)?;
-    Ok(WorkerResponse::Prepared {
-        base: crate::paths::path_string(&locations.root.canonicalize()?)?,
-        cache_root: crate::paths::path_string(&locations.cache.canonicalize()?)?,
-        root: crate::paths::path_string(&root)?,
-    })
+    Ok((
+        WorkerResponse::Prepared {
+            base: crate::paths::path_string(&locations.root.canonicalize()?)?,
+            cache_root: crate::paths::path_string(&locations.cache.canonicalize()?)?,
+            root: crate::paths::path_string(&root)?,
+        },
+        lock,
+    ))
 }
 
 fn workspace_root(root: &Path) -> Result<std::path::PathBuf> {
@@ -60,7 +80,16 @@ fn workspace_root(root: &Path) -> Result<std::path::PathBuf> {
 }
 
 fn execute(request: &RunRequest, input: &mut File, output: &mut impl Write) -> WorkerResponse {
-    let status = match run_command(request, input, output) {
+    let mut request = request.clone();
+    let defaults = match crate::cache::prepare(&request) {
+        Ok(defaults) => defaults,
+        Err(error) => return error_response("execution", error),
+    };
+    for (name, value) in defaults {
+        request.env.entry(name).or_insert(value);
+    }
+    // Execution and collection must see the same resolved target and cache settings.
+    let status = match run_command(&request, input, output) {
         Ok(status) => status,
         Err(error) => return error_response("execution", error),
     };
@@ -68,7 +97,7 @@ fn execute(request: &RunRequest, input: &mut File, output: &mut impl Write) -> W
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
     let files = if status.success() {
-        match crate::collection::collect(request) {
+        match crate::collection::collect(&request) {
             Ok(files) => files,
             Err(error) => return error_response("collection", error),
         }
@@ -98,11 +127,9 @@ fn run_command(
     );
     let cwd = fs::canonicalize(cwd).with_context(|| format!("resolve {}", cwd.display()))?;
     crate::paths::require_within(&cwd, &root)?;
-    let cache_env = crate::cache::prepare(request)?;
     let (program, args) = request.argv.split_first().context("missing command")?;
     let mut command = Command::new(program);
     command.args(args).current_dir(&cwd);
-    command.envs(cache_env);
     let state = &request.terminal;
     if (state.stdin_tty || state.stdout_tty || state.stderr_tty)
         && let Some(term) = &state.term
@@ -110,10 +137,30 @@ fn run_command(
         command.env("TERM", term);
     }
     command.envs(&request.env).env("PWD", &cwd);
-    set_nonblocking(input).context("configure worker input")?;
+    let _nonblocking = NonblockingGuard::new(input).context("configure worker input")?;
     let mut process = Process::spawn(command, state)
         .with_context(|| format!("launch {program:?} in {}", cwd.display()))?;
     process.relay(input, output)
+}
+
+struct NonblockingGuard {
+    fd: RawFd,
+    original_flags: libc::c_int,
+}
+
+impl NonblockingGuard {
+    fn new(file: &File) -> io::Result<Self> {
+        let fd = file.as_raw_fd();
+        let original_flags = syscall(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+        syscall(unsafe { libc::fcntl(fd, libc::F_SETFL, original_flags | libc::O_NONBLOCK) })?;
+        Ok(Self { fd, original_flags })
+    }
+}
+
+impl Drop for NonblockingGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::fcntl(self.fd, libc::F_SETFL, self.original_flags) };
+    }
 }
 
 struct Process {
@@ -121,6 +168,7 @@ struct Process {
     stdin: Option<CommandInput>,
     outputs: Vec<CommandOutput>,
     controlling: Option<RawFd>,
+    reaped: bool,
 }
 
 impl Process {
@@ -171,17 +219,18 @@ impl Process {
                 stdin: Some(stdin),
                 outputs,
                 controlling,
+                reaped: false,
             },
         )
     }
 
     fn relay(&mut self, input: &mut File, wire: &mut impl Write) -> Result<ExitStatus> {
         write_frame(wire, STDIN_CREDIT, &INITIAL_STDIN_CREDIT.to_be_bytes())?;
-        let mut transport_open = true;
         let mut reader = FrameReader::default();
         let mut descriptors = Vec::with_capacity(2 + self.outputs.len());
         loop {
             if let Some(status) = self.child.try_wait()? {
+                self.reaped = true;
                 // A descendant can still hold a stream open after the command has exited.
                 // Drain bytes already readable without waiting for that handle to close.
                 for output in &mut self.outputs {
@@ -194,10 +243,7 @@ impl Process {
                 self.stdin = None;
             }
             descriptors.clear();
-            descriptors.push(poll_descriptor(
-                transport_open.then_some(input.as_raw_fd()),
-                libc::POLLIN,
-            ));
+            descriptors.push(poll_descriptor(Some(input.as_raw_fd()), libc::POLLIN));
             descriptors.push(poll_descriptor(
                 self.stdin.as_ref().and_then(CommandInput::write_fd),
                 libc::POLLOUT,
@@ -233,8 +279,15 @@ impl Process {
                 match reader.read(input) {
                     Ok(Some(frame)) => self.receive(frame)?,
                     Ok(None) => {
-                        transport_open = false;
-                        self.close_stdin()?;
+                        if let Some(status) = self.child.try_wait()? {
+                            self.reaped = true;
+                            for output in &mut self.outputs {
+                                while output.read_into(wire)? {}
+                            }
+                            return Ok(status);
+                        }
+                        self.terminate();
+                        bail!("client connection closed while remote command was running");
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Err(error) => return Err(error).context("read worker input"),
@@ -294,6 +347,36 @@ impl Process {
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    fn terminate(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let group = self.child.id() as libc::pid_t;
+        let _ = unsafe { libc::kill(-group, libc::SIGTERM) };
+        for _ in 0..10 {
+            if !self.reaped && matches!(self.child.try_wait(), Ok(Some(_))) {
+                self.reaped = true;
+            }
+            let alive = unsafe { libc::kill(-group, 0) } == 0
+                || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            if self.reaped && !alive {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = unsafe { libc::kill(-group, libc::SIGKILL) };
+        if !self.reaped {
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.terminate();
     }
 }
 
@@ -530,14 +613,14 @@ fn signal_number(name: &[u8]) -> Result<libc::c_int> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
-    use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::thread::JoinHandle;
 
     fn request(cwd: &Path, args: &[&str], terminal: TerminalState) -> RunRequest {
         let cwd = cwd.to_str().unwrap().to_owned();
         RunRequest {
             root: cwd.clone(),
             cache_root: None,
+            client_target: None,
             cwd,
             argv: args.iter().map(|arg| (*arg).to_owned()).collect(),
             env: Default::default(),
@@ -719,7 +802,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let alias = root.path().join("alias");
         std::os::unix::fs::symlink("/", &alias).unwrap();
-        let error = prepare(alias.to_str(), "").unwrap_err();
+        let Err(error) = prepare(alias.to_str(), "") else {
+            panic!("expected filesystem root rejection");
+        };
         assert_eq!(
             error.to_string(),
             "remote root cannot be the filesystem root"
@@ -749,5 +834,38 @@ mod tests {
             handle.join().unwrap().unwrap().signal(),
             Some(libc::SIGTERM)
         );
+    }
+
+    #[test]
+    fn terminates_process_group_including_grandchildren_on_transport_disconnect() {
+        let cwd = tempfile::tempdir().unwrap();
+        let pid_file = cwd.path().join("grandchild.pid");
+        let request = request(
+            cwd.path(),
+            &[
+                "/bin/sh",
+                "-c",
+                "trap '' TERM; /bin/sleep 60 & echo $! > \"$1\"; printf ready; wait",
+                "sh",
+                pid_file.to_str().unwrap(),
+            ],
+            TerminalState::default(),
+        );
+        let (control, mut output, handle) = launch(request);
+        let frame = read_output_frame(&mut output).unwrap();
+        assert_eq!(frame.payload, b"ready");
+        let grandchild: libc::pid_t = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(grandchild, 0) }, 0);
+
+        drop(control);
+        drop(output);
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("client connection closed"));
+        assert_eq!(unsafe { libc::kill(grandchild, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
 }

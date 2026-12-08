@@ -67,7 +67,7 @@ pub(crate) fn upload(project: &Project, local_excludes: &[ExcludedPath]) -> Resu
         add_rule(&mut rules, b'H', &excluded.path, excluded.directory)?;
     }
 
-    let mut command = rsync(project)?;
+    let mut command = rsync(project, false)?;
     command.arg("--delete-before");
     if !rules.is_empty() {
         command.arg("--filter=merge -");
@@ -102,7 +102,7 @@ pub(crate) fn download(project: &Project, files: &[String]) -> Result<()> {
         paths.extend_from_slice(file.as_bytes());
         paths.push(0);
     }
-    let mut command = rsync(project)?;
+    let mut command = rsync(project, true)?;
     command
         .arg("--files-from=-")
         .arg("--")
@@ -111,14 +111,20 @@ pub(crate) fn download(project: &Project, files: &[String]) -> Result<()> {
     transfer(command, &paths, "collection")
 }
 
-fn rsync(project: &Project) -> Result<Command> {
+fn rsync(project: &Project, preserve_times: bool) -> Result<Command> {
     let mut command = Command::new("rsync");
     // macOS's openrsync and GNU rsync quote remote arguments differently.
     // Keep rsync's remote path fixed and quote the remote directory ourselves.
+    // Uploads omit -t so fresh workspace files take nanosecond timestamps from
+    // the remote worker's clock, avoiding cross-host clock skew and 1-second
+    // openrsync mtime truncation against shared native build caches. Downloads
+    // use -c (--checksum) so page-aligned binaries rebuilt within the same
+    // whole second are never skipped by rsync's size+mtime quick check.
+    let flags = if preserve_times { "-rlptc0" } else { "-rlp0" };
     let remote_shell =
         "sh -c 'shift; exec ssh -T -- \"$RBUILD_RSYNC_HOST\" \"$RBUILD_RSYNC_PREFIX $*\"' --";
     command
-        .args(["-rlpt0", "-e", remote_shell])
+        .args([flags, "-e", remote_shell])
         .env("RBUILD_RSYNC_HOST", &project.config.remote.host)
         .env(
             "RBUILD_RSYNC_PREFIX",

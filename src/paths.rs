@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use walkdir::WalkDir;
 
 pub(crate) fn canonicalize(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(path).with_context(|| format!("resolve {}", path.display()))
@@ -99,6 +100,37 @@ pub(crate) fn resolve_output(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Ensure a collected file, symlink, or directory tree (including nested symlinks)
+/// stays within `root` without non-portable absolute remote links.
+pub(crate) fn validate_collected_path(root: &Path, candidate: &Path) -> Result<String> {
+    let relative = candidate.strip_prefix(root).with_context(|| {
+        format!(
+            "{} is outside the project root {}",
+            candidate.display(),
+            root.display()
+        )
+    })?;
+    for entry in WalkDir::new(candidate).follow_links(false) {
+        let entry =
+            entry.with_context(|| format!("inspect collected path {}", candidate.display()))?;
+        if entry.file_type().is_symlink() {
+            let target = std::fs::read_link(entry.path())
+                .with_context(|| format!("read symlink {}", entry.path().display()))?;
+            ensure!(
+                !target.is_absolute(),
+                "symlink {} points outside the project root {}",
+                entry.path().display(),
+                root.display()
+            );
+            let parent = entry.path().parent().context("symlink has no parent")?;
+            require_within(&resolve_output(&parent.join(target))?, root)?;
+        } else {
+            require_within(&canonicalize(entry.path())?, root)?;
+        }
+    }
+    path_string(relative)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -128,6 +160,39 @@ mod tests {
         assert_eq!(
             map_value("not yet/created", &local_root, remote_root).unwrap(),
             "not yet/created"
+        );
+    }
+
+    #[test]
+    fn collected_path_validation_checks_nested_and_dangling_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let nested = root.join("target/debug/build/pkg/out");
+        std::fs::create_dir_all(&nested).unwrap();
+        let root = root.canonicalize().unwrap();
+        let nested = root.join("target/debug/build/pkg/out");
+
+        symlink("../sibling/generated.bin", nested.join("dangling-ok")).unwrap();
+        assert_eq!(
+            validate_collected_path(&root, &root.join("target/debug/build")).unwrap(),
+            "target/debug/build"
+        );
+
+        symlink("../../../../../../outside", nested.join("escape-rel")).unwrap();
+        assert!(
+            validate_collected_path(&root, &root.join("target/debug/build"))
+                .unwrap_err()
+                .to_string()
+                .contains("outside the project root")
+        );
+        std::fs::remove_file(nested.join("escape-rel")).unwrap();
+
+        symlink(root.join("Cargo.toml"), nested.join("abs-in-root")).unwrap();
+        assert!(
+            validate_collected_path(&root, &root.join("target/debug/build"))
+                .unwrap_err()
+                .to_string()
+                .contains("outside the project root")
         );
     }
 }

@@ -15,11 +15,11 @@ fn main() {
 
     let result = match args.as_slice() {
         [arg] if arg == "worker" => rbuild::worker::run().map(|()| 0),
-        [arg] if arg == "--version" => {
+        [arg] if arg == "--version" || arg == "-V" => {
             println!("rbuild {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
-        [] => {
+        [] | [_] if args.first().is_none_or(|arg| arg == "--") => {
             print_help();
             Ok(2)
         }
@@ -27,6 +27,7 @@ fn main() {
             print_help();
             Ok(0)
         }
+        [first, rest @ ..] if first == "--" => rbuild::client::run(rest.to_vec()),
         _ => rbuild::client::run(args),
     };
 

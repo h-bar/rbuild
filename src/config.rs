@@ -187,6 +187,7 @@ pub fn prepare_invocation(
     Ok(RunRequest {
         root: root.clone(),
         cache_root: None,
+        client_target: Some(env!("RBUILD_TARGET").to_owned()),
         cwd: remote_cwd,
         argv,
         env,
@@ -204,6 +205,11 @@ fn map_args(argv: &mut [String], options: &[String], local: &Path, remote: &Path
             if options.iter().any(|option| option == name) {
                 *arg = format!("{name}={}", map_value(value, local, remote)?);
             }
+        } else if arg.starts_with("-C")
+            && arg.len() > 2
+            && options.iter().any(|option| option == "-C")
+        {
+            *arg = format!("-C{}", map_value(&arg[2..], local, remote)?);
         } else if options.contains(arg)
             && let Some(value) = args.next()
         {
@@ -275,6 +281,8 @@ mod tests {
         let unmapped = project.root.join("../elsewhere").display().to_string();
         let argv = vec![
             "cargo".to_owned(),
+            "-C".to_owned(),
+            nested.display().to_string(),
             "build".to_owned(),
             "--manifest-path".to_owned(),
             manifest.clone(),
@@ -288,6 +296,10 @@ mod tests {
             ("RUSTFLAGS".to_owned(), "local".to_owned()),
             ("CARGO_ENCODED_RUSTFLAGS".to_owned(), "a\u{1f}b".to_owned()),
             ("CARGO_TARGET_DIR".to_owned(), target.clone()),
+            (
+                "CARGO_BUILD_TARGET".to_owned(),
+                "x86_64-unknown-linux-gnu".to_owned(),
+            ),
             ("BUILD_LABEL".to_owned(), String::new()),
             ("LOCAL_PATH".to_owned(), manifest),
             ("HOME".to_owned(), "/local/home".to_owned()),
@@ -301,9 +313,18 @@ mod tests {
         )
         .unwrap();
         let mut expected = argv;
-        expected[3] = "/srv/work/project/crate/Cargo.toml".to_owned();
-        expected[4] = "--target-dir=/srv/work/project/target custom".to_owned();
+        expected[2] = "/srv/work/project/crate".to_owned();
+        expected[5] = "/srv/work/project/crate/Cargo.toml".to_owned();
+        expected[6] = "--target-dir=/srv/work/project/target custom".to_owned();
         assert_eq!(request.argv, expected);
+        assert_eq!(
+            request.client_target.as_deref(),
+            Some(env!("RBUILD_TARGET"))
+        );
+        assert_eq!(
+            request.env["CARGO_BUILD_TARGET"],
+            "x86_64-unknown-linux-gnu"
+        );
         assert_eq!(request.cwd, "/srv/work/project/crate");
         assert_eq!(request.env["PWD"], request.cwd);
         assert_eq!(request.env["RUSTFLAGS"], "explicit");
@@ -313,7 +334,7 @@ mod tests {
             "/srv/work/project/target custom"
         );
         assert_eq!(request.env["BUILD_LABEL"], "");
-        assert_eq!(request.env["LOCAL_PATH"], expected[3]);
+        assert_eq!(request.env["LOCAL_PATH"], expected[5]);
         assert!(!request.env.contains_key("HOME"));
         assert!(!request.env.contains_key("MISSING"));
     }

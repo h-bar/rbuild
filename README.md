@@ -16,7 +16,65 @@ commands or collection lists.
 
 ## Build and install
 
-Build the client on the Mac and the runner on the Linux machine:
+For automatic setup, run this from an rbuild checkout on your **Mac**:
+
+```sh
+./scripts/setup.sh --check
+./scripts/setup.sh
+# Or: just setup
+```
+
+Mac setup requires Python 3.11+, SSH access to the Linux host in `rbuild.toml`,
+and an Apple macOS SDK. It uses the SDK selected by `xcrun` by default. To use
+downloaded Apple Command Line Tools instead, supply the installer archive:
+
+```sh
+./scripts/setup.sh --clt-archive ~/Downloads/Command_Line_Tools.dmg
+# A .pkg installer or an installed SDK directory is also supported:
+./scripts/setup.sh --clt-archive ~/Downloads/Command_Line_Tools.pkg
+./scripts/setup.sh --sdk /path/to/MacOSX.sdk
+```
+
+The archive is expanded on the Mac without installing Command Line Tools or
+changing `xcode-select`. Setup selects its newest macOS SDK. It uses **Apple SDKs
+only**, requires SDK version 11 or newer, and never downloads an alternative SDK.
+Obtain CLT installers from [Apple Developer Downloads](https://developer.apple.com/download/all/).
+
+The Mac setup command:
+
+1. Packages and caches the Apple SDK, then transfers it and the rbuild sources over SSH.
+2. Installs Linux build packages, a private Rust toolchain, and a pinned OSXCross revision.
+3. Builds the native Linux worker and a macOS client matching the Mac's architecture.
+4. Installs the remote worker launcher with its Rust, SDK, and linker environment.
+5. Downloads the macOS client, checks its architecture, runs `--version` on the Mac,
+   and installs it at `~/.local/bin/rbuild`.
+
+Debian/Ubuntu package installation uses `apt-get` and may prompt for the remote
+user's sudo password. Run setup in a terminal. `--skip-packages` uses preinstalled
+dependencies and never invokes sudo. `--check` only inspects prerequisites; it
+does not mount archives, upload files, install packages, or build anything.
+Neither mode installs an SSH server or configures SSH authentication.
+
+Defaults are `~/.local/share/rbuild/setup` on Linux and
+`~/Library/Caches/rbuild/setup` for SDK archives on the Mac. Repeat runs reuse
+matching SDK/toolchain caches. The worker launcher loads its environment for
+non-interactive SSH, without editing shell startup files or global Cargo config.
+Remote `CARGO_HOME` remains available to normal worker commands; the bootstrap's
+private Cargo download/build caches are used only during setup.
+
+Use `--host` to override `remote.host`, `--remote-prefix` to choose a remote
+installation directory, or `--bin-dir` for the local client location. An explicit
+`remote.runner` must be an absolute path or start with `~/`; setup installs the
+launcher there. `--toolchain` selects a Rust version and `--deployment-target`
+sets the minimum supported macOS version within the SDK's supported range.
+Setup validates execution on the current Mac; test older deployment versions
+separately. See `./scripts/setup.sh --help` for all options.
+
+On a **Linux** machine, `./scripts/setup.sh` installs native Linux worker support
+on that machine. It does not install macOS targets, an SDK, or OSXCross. macOS
+cross-compilation setup belongs to the Mac client that needs it.
+
+For manual installation, build the client on the Mac and the runner on Linux:
 
 ```sh
 cargo build --release --locked
@@ -37,7 +95,8 @@ Build for each machine's operating system and
 architecture; the Mac executable will not run on Linux.
 
 Both machines need SSH and rsync. The remote machine also needs the tools and
-dependencies for the command being run. Rbuild does not install them. Configure
+dependencies for the command being run. Normal rbuild invocations do not install
+them; the setup script provisions Rust and the selected cross-toolchain. Configure
 the SSH connection normally, including host keys and authentication.
 
 To build this project remotely using its `rbuild.toml` configuration:
@@ -47,7 +106,10 @@ just build
 ```
 
 This builds and runs the current local client, then executes `cargo build --locked`
-on the configured remote machine.
+on the configured remote machine, targeting the local client's platform by default.
+The remote host must have the corresponding cross-compilation toolchain installed.
+With this project's `CARGO_TARGET_DIR`, an Apple Silicon client collects its binary
+at `target/ubuntu-dev/aarch64-apple-darwin/debug/rbuild`.
 
 ## Project setup
 
@@ -96,9 +158,10 @@ same remote root. Run rbuild from the project root or a subdirectory; the comman
 runs at the corresponding location inside its allocated workspace.
 
 Successful workspaces are removed after their outputs have been collected.
-Failed or interrupted workspaces remain for inspection and are never reused.
-Existing files directly under `remote.root` are left in place; they are not used
-as inputs for new invocations.
+Recent failed or interrupted workspaces remain for inspection and are never
+reused; older inactive failures are pruned automatically while active concurrent
+workspaces remain locked. Existing files directly under `remote.root` are left
+in place; they are not used as inputs for new invocations.
 
 Use `.rbuildignore` at the project root to exclude files from source sync:
 
@@ -130,8 +193,9 @@ value in place. The runner uses the actual remote working directory for `PWD`.
 Remote `PATH` and home settings remain in effect unless explicitly overridden.
 Included `.env` files are synced as files and loaded by the native command.
 
-The Cargo build definition forwards `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, and
-`CARGO_TARGET_DIR`. Thus this runs the remote build with the supplied flags:
+The Cargo definitions forward `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
+`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and `CARGO_BUILD_TARGET`. Thus
+this runs the remote build with the supplied flags:
 
 ```sh
 RUSTFLAGS="-D warnings" rbuild cargo build
@@ -141,6 +205,44 @@ Known command path options and declared forwarded path variables translate local
 absolute project paths to their remote counterparts. Relative paths remain
 relative. For extra project environment variables containing a single path, list
 their names in `env.paths` as well as `env.forward`.
+
+## Compilation target
+
+Cargo `build`, `check`, `test`, and `run` (including their short aliases) default
+to the local client's platform. An Apple Silicon Mac therefore requests
+`aarch64-apple-darwin`, even when the worker runs on Linux. The platform is the
+target triple of the client executable, including its architecture and ABI;
+detecting it does not require a local Rust installation. A client running under
+architecture emulation uses its executable's target architecture.
+
+The worker sets `CARGO_BUILD_TARGET` only when no target is already selected by
+`--target`, `--config build.target`, the effective `CARGO_BUILD_TARGET` environment,
+or Cargo configuration files. Both synced project configuration and remote Cargo
+home configuration count as explicit settings. Explicit empty values are also
+preserved for Cargo to interpret. Arguments remain unchanged.
+
+To request a Linux binary explicitly, for example:
+
+```sh
+rbuild cargo build --release --target x86_64-unknown-linux-gnu
+# Or select the target through Cargo's environment:
+CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu rbuild cargo build --release
+```
+
+The remote host needs the Rust target, linker, SDK, and any target dependencies.
+For macOS on Linux this typically means a toolchain such as
+[OSXCross](https://github.com/tpoechtrager/osxcross) with a macOS SDK; adding the
+Rust target alone is insufficient. Configure remote SDK and linker paths in Cargo
+configuration, the worker's environment, or `[env.set]`. See
+[Rust's macOS target documentation](https://doc.rust-lang.org/rustc/platform-support/apple-darwin.html).
+Normal rbuild invocations do not install toolchains or fall back to the remote platform when a
+cross-compilation fails; the build tool reports its error normally.
+
+`cargo test` and `cargo run` still execute remotely, so a foreign target requires
+a Cargo runner capable of running it. Use an explicit remote-compatible target
+for native remote execution, or `cargo test --no-run` to compile tests only.
+pnpm scripts and unrecognized commands retain their tool's target behavior;
+rbuild cannot infer a compilation target for arbitrary scripts.
 
 ## Cache reuse
 
@@ -193,8 +295,11 @@ The bundled Cargo build rules collect broad output patterns:
 
 | Invocation | Standard collection paths |
 | --- | --- |
-| `cargo build` | `target/debug/*`, `Cargo.lock` |
-| `cargo build --release` or `cargo build -r` | `target/release/*`, `Cargo.lock` |
+| `cargo build` | `target/<client-target>/debug/*`, `Cargo.lock` |
+| `cargo build --release` or `cargo build -r` | `target/<client-target>/release/*`, `Cargo.lock` |
+
+`<client-target>` is the client's target triple, such as `aarch64-apple-darwin`.
+Explicit targets and target directories select their corresponding output paths.
 
 Matching directories are copied recursively, so extra matching build files may
 return to the Mac. Collection also works when the build reuses cached files.
@@ -217,9 +322,13 @@ directories, target triples, profiles, and ordinary Cargo configuration files.
 
 If source sync fails, the command is not started. A command failure returns its
 exit status and skips collection. A collection or transport failure returns a
-nonzero status. Successful workspaces are removed after collection. There are no
-retries, rollback, or cleanup after failure; remove retained invocation directories
-manually once their processes have stopped.
+nonzero status. If the SSH session drops while the command is running, the
+worker terminates the remote process group so builds or servers are not
+orphaned. Successful workspaces are removed after collection. There are no
+retries or rollback; older inactive failed workspaces are pruned automatically.
+For rapid back-to-back invocations, configuring OpenSSH `ControlMaster auto` and
+`ControlPersist` in `~/.ssh/config` avoids repeated SSH handshakes across worker
+and rsync connections.
 
 Linux and macOS are the supported platforms. Command arguments, configuration,
 environment values, and collected paths use UTF-8; output and stdin are arbitrary
@@ -307,6 +416,7 @@ directories into subsequent workspaces.
 ```sh
 cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
+python3 -B -m unittest discover -s tests -p 'test_setup.py'
 ```
 
 End-to-end tests require rsync, Python 3, Git, Cargo, Node.js, pnpm (10.26+ or 12),
@@ -314,6 +424,9 @@ End-to-end tests require rsync, Python 3, Git, Cargo, Node.js, pnpm (10.26+ or 1
 They use a local SSH substitute to exercise the complete client/runner flow
 with real rsync, without requiring a
 configured SSH server. See [DESIGN.md](DESIGN.md) for the behavior contract.
+
+Setup tests require Python 3.11+. They test orchestration with temporary SDK
+fixtures and mocked installers; they do not provision a real cross-toolchain.
 
 Adding support for another build tool includes choosing its native cache policy
 in `definitions/commands.toml` and implementing that policy alongside the tool's

@@ -7,7 +7,7 @@
 ## Core flow
 
 1. Read the project configuration, select the tool-owned command definition, and allocate a fresh remote workspace.
-2. Sync project files except those excluded by `.rbuildignore`, and prepare the configured environment values for the remote process.
+2. Sync project files except those excluded by `.rbuildignore`, and prepare the configured environment values and tool-owned compilation target fallback for the remote process.
 3. Execute the exact supplied program and arguments once, applying only explicitly declared path translations. Use the corresponding remote working directory.
 4. Forward stdin, stdout, stderr, terminal events, and the command’s exit status.
 5. After a successful exit, copy the configured files back to their corresponding local paths, then remove the invocation workspace.
@@ -24,15 +24,59 @@ rbuild cargo build --release
 
 Command definitions ship with rbuild and apply across projects. They select collection rules, declare path-valued options, and supply environment defaults. They never insert flags, change profiles, substitute another command, or schedule an additional command. Any executable available in the configured remote environment can run; a command without a tool-owned definition runs with the project environment settings and no automatic collection or command-specific path translation.
 
+## Compilation target
+
+Supported Cargo commands (`build`, `check`, `test`, `run`, and their aliases) compile
+for the client's platform unless the user explicitly selects a target. Carry the
+client executable's build target triple in the run request; use Cargo's build-time
+`TARGET`, not `HOST`, so cross-compiling rbuild preserves the intended client
+platform. No local compiler probe is required. An emulated client uses its
+executable's architecture and ABI.
+
+Resolve the fallback on the worker after source sync. Preserve `--target`, inline
+or file-based `--config build.target`, the effective `CARGO_BUILD_TARGET`, and
+ordinary Cargo configuration (including remote Cargo home and ancestor files).
+Explicit empty selections are preserved. Forward local `CARGO_BUILD_TARGET` by
+default. Only when all explicit selections are absent, supply the client triple
+through `CARGO_BUILD_TARGET`. Cache overrides must not disable this fallback.
+Resolve native defaults once and use the same effective environment for command
+execution and output collection. Default outputs include the target triple even
+when the client and worker use the same platform.
+
+The remote host owns its toolchains, SDKs, linkers, and target dependencies.
+Missing cross-compilation support fails through the native command without
+retrying for a different platform. `test` and `run` execute remotely and therefore
+need a suitable Cargo runner for foreign targets, or an explicit remote-compatible
+target. pnpm scripts and unknown commands receive no inferred target.
+
+## Setup
+
+Setup is an explicit bootstrap operation, separate from normal command execution.
+Run `scripts/setup.sh` on the client. On macOS it reads the configured Linux host,
+packages the selected Apple SDK (installed locally or extracted from a downloaded
+Command Line Tools `.dmg`/`.pkg`), and provisions a native Linux worker plus the
+cross-toolchain for that Mac's architecture. It accepts Apple SDKs only. It
+downloads the cross-built client, checks its architecture and starts it on the Mac
+before replacing the installed client. On Linux the same entry point provisions
+native worker support on the current machine without adding a macOS toolchain.
+
+The worker launcher loads managed Rust and target-specific SDK/linker defaults
+for non-interactive SSH. Setup does not rewrite shell startup files, global Cargo
+configuration, or project target selection. Existing target environment values
+remain explicit overrides. SDK archives and matching toolchain builds are reused;
+native Linux setup preserves a previously installed macOS environment. Package
+installation is limited to explicit setup runs; read-only `--check` performs no
+installation, upload, archive mounting, or build.
+
 ## Project and input sync
 
 The directory containing `rbuild.toml` is the project root. Find it by searching from the invocation directory upward. The configured remote root is a container. Atomically create a new empty workspace beneath `<remote.root>/.rbuild/invocations/run-*/` for every invocation, and map the local project root to that directory. An invocation from a subdirectory runs in the same relative subdirectory remotely.
 
 Only `remote.host` is required. The default runner is `~/.local/bin/rbuild`, with `~` expanded using the remote shell's `HOME`. The worker resolves an omitted root to `$XDG_STATE_HOME/rbuild/projects/<project-id>` and a cache directory to `$XDG_CACHE_HOME/rbuild/projects/<project-id>`, falling back to `~/.local/state` and `~/.cache` for unset, empty, or relative XDG settings. The project ID combines the canonical local checkout's basename with a stable path hash. Explicit roots, including `~/` paths, retain `<remote.root>/.rbuild` as their cache directory. Cargo retains its native `CARGO_HOME` or `~/.cargo`; no cache migration or privileged setup occurs automatically.
 
-Concurrent invocations have independent source trees and output directories. There is no build lock or workspace pool. Allocation occurs on the remote machine, so aliases and different clients cannot cause workspace reuse. Existing files at the configured remote root are not copied into an invocation. Remove a workspace only after successful execution and collection; retain failed or interrupted workspaces without reusing them.
+Concurrent invocations have independent source trees and output directories. There is no build lock or workspace pool. Allocation occurs on the remote machine, so aliases and different clients cannot cause workspace reuse. Existing files at the configured remote root are not copied into an invocation. Remove a workspace only after successful execution and collection; retain recent failed or interrupted workspaces without reusing them, automatically pruning older inactive failures while leaving locked live workspaces untouched.
 
-Use rsync over SSH to sync files, directory structure, executable permissions, and modification times. Sync all included files regardless of Git tracking status or `.gitignore`. Each fresh workspace reflects current source names and excludes files deleted locally. Paths excluded by `.rbuildignore` are not uploaded.
+Use rsync over SSH to sync files, directory structure, and executable permissions. Source uploads omit client modification times so fresh workspace files receive nanosecond timestamps from the remote worker's clock, preventing cross-host clock skew and sub-second `openrsync` truncation from suppressing rebuilds against shared native caches. Sync all included files regardless of Git tracking status or `.gitignore`. Each fresh workspace reflects current source names and excludes files deleted locally. Paths excluded by `.rbuildignore` are not uploaded.
 
 Read only the project-root `.rbuildignore`, using Git ignore pattern syntax for all files, including tracked files. Without it, every file under the project root is eligible for sync. Projects explicitly exclude local Git data, dependencies, and generated output when appropriate:
 
@@ -103,8 +147,8 @@ For Cargo’s standard output layout, the shared rules are:
 
 | Command | Collect |
 | --- | --- |
-| `cargo build` | `target/debug/*`, `Cargo.lock` |
-| `cargo build --release` or `cargo build -r` | `target/release/*`, `Cargo.lock` |
+| `cargo build` | `target/<client-target>/debug/*`, `Cargo.lock` |
+| `cargo build --release` or `cargo build -r` | `target/<client-target>/release/*`, `Cargo.lock` |
 
 Patterns cover all matching outputs, not just a named binary. Collecting some extra files is acceptable. A matching directory is copied recursively, so broad patterns can include dependencies or other build files. The tool does not need to identify the exact artifacts generated by the current invocation.
 
@@ -114,11 +158,11 @@ Example environment and path settings in rbuild’s internal Cargo build definit
 
 ```toml
 [commands."cargo build"]
-path_args = ["--manifest-path", "--target-dir"]
+path_args = ["-C", "--manifest-path", "--target-dir"]
 
 [commands."cargo build".env]
-forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR"]
-paths = ["CARGO_TARGET_DIR"]
+forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"]
+paths = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
 set = {}
 ```
 
@@ -158,25 +202,26 @@ remain opaque; this is not a general changed-file collector. Known pnpm CLI
 working/output paths are checked before execution. Arbitrary scripts and native
 configuration must also keep final outputs inside their invocation workspace.
 
-Copy the selected files with rsync to the same relative paths in the local project, preserving executable permissions and directory structure. Existing cached files are eligible: a successful command need not rewrite an output for it to be collected. Copy only the configured paths and do not delete other local files. Serialize collection into the same local checkout to avoid interleaved downloads, without serializing remote execution.
+Copy the selected files with rsync (`--checksum`) to the same relative paths in the local project, preserving executable permissions, modification times, and directory structure. Validate all matched files, directory trees, and nested relative symlinks on the worker before download so neither absolute remote symlinks nor relative symlinks escaping the workspace can be collected. Existing cached files are eligible: a successful command need not rewrite an output for it to be collected. Copy only the configured paths and do not delete other local files. Serialize collection into the same local checkout to avoid interleaved downloads, without serializing remote execution.
 
 The command’s output is not used to determine what to collect. There is no parsing of stdout or stderr and no additional build invocation. The tool-owned definition supplies the collection patterns. A collected `Cargo.lock` is simply another configured file and remains eligible for subsequent input sync.
 
 ## Completion and scope
 
-If source sync fails, do not start the command. If the command fails, return its exit status and skip collection. A missing configured result or failed collection produces a nonzero exit status. A successful invocation is removed only after collection finishes. Failed or interrupted workspaces remain for inspection and manual removal after their processes have stopped. No retry, rollback, or recovery is required.
+If source sync fails, do not start the command. If the command fails, return its exit status and skip collection. A missing configured result or failed collection produces a nonzero exit status. A successful invocation is removed only after collection finishes. If the client or SSH session disconnects while a command is running, the worker terminates the remote command's process group rather than leaving orphaned processes behind. Recent failed or interrupted workspaces remain for inspection, while older inactive failures are pruned automatically during workspace preparation. No retry or rollback is performed.
 
-A long-running command remains in the foreground until it exits or the user interrupts it. Inputs are synced before execution; collection happens after a successful exit. Live source watching, modifying build behavior, automatic artifact discovery, dependency installation, port forwarding, and network setup are outside this tool’s scope. The user provides a reachable remote machine with the tools and configuration needed to run the command.
+A long-running command remains in the foreground until it exits or the user interrupts it. Inputs are synced before execution; collection happens after a successful exit. Live source watching, automatic artifact discovery, dependency installation, port forwarding, and network setup are outside this tool’s scope. The user provides a reachable remote machine with the tools and configuration needed to run the command.
 
 ## Acceptance checks
 
 | Scenario | Expected result |
 | --- | --- |
 | Exact execution | A recording executable receives the supplied argument array once. No flags or extra commands are added. |
+| Client compilation target | Supported Cargo commands default to the client executable's platform, including across different worker platforms. Explicit flags, environment values, and Cargo configuration override the default. Execution and collection use the same resolved target; missing toolchains never trigger a remote-platform fallback. |
 | Input and environment sync | A file ignored by Git but not excluded by `.rbuildignore` reaches the remote machine. Tool-owned environment defaults apply without project duplication. Project forwarding adds variables, project-set values override defaults and forwarded values, and empty values are preserved. Excluded paths are not uploaded; files at the configured remote container root stay untouched. |
 | Native I/O | Output bytes, stream placement, stdin, EOF, terminal behavior, and exit status match direct execution with the same remote environment. |
 | Working directory and paths | A nested invocation runs in the corresponding remote subdirectory. Declared absolute project paths map correctly; other arguments remain literal. |
-| Shared command definitions | Two projects with different binary names use the same Cargo definitions without project collection settings. Plain builds collect `target/debug/*` and `Cargo.lock`; release builds collect `target/release/*` and `Cargo.lock`. Release flag order does not change rule selection or execution. |
+| Shared command definitions | Two projects with different binary names use the same Cargo definitions without project collection settings. Plain builds collect `target/<client-target>/debug/*` and `Cargo.lock`; release builds collect `target/<client-target>/release/*` and `Cargo.lock`. Explicit targets take precedence. Release flag order does not change rule selection or execution. |
 | Configured collection | All files and directory trees matched by the tool-owned patterns return to their corresponding local paths, including extra matching build files. A native shared cache can supply outputs to a fresh invocation; no earlier workspace is reused. |
 | Concurrent builds | Two invocations through aliases of one remote root start before either finishes, use distinct source and target directories, and collect their own artifacts. |
 | Native cache reuse | Two fresh Cargo invocations use configured native caches; the second builds offline with the dependency origin unavailable and reuses compiled dependency intermediates from a separate build directory. Changed source produces updated outputs. Changed compiler flags rebuild the affected dependency and change the executable's behavior; repeating those flags reuses the compiled dependency again. Compiler wrappers remain in use. |

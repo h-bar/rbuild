@@ -19,11 +19,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
       - name: Install pnpm
         run: npm install --global pnpm@${{ matrix.pnpm }}
       - name: Install rsync on Linux
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y rsync
       - run: cargo fmt --all --check
+      - run: bash -n scripts/setup.sh scripts/setup-linux.sh
+      - run: python3 -B -m unittest discover -s tests -p 'test_setup.py'
       - run: cargo test --locked
       - run: cargo clippy --all-targets --locked -- -D warnings

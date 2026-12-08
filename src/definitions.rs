@@ -90,7 +90,7 @@ pub(crate) fn find(argv: &[String]) -> Option<&'static CommandDefinition> {
                 "check" | "c" => return definitions.commands.get("cargo check"),
                 "test" | "t" => return definitions.commands.get("cargo test"),
                 "run" | "r" => return definitions.commands.get("cargo run"),
-                "--color" | "--config" | "-Z" => {
+                "--color" | "--config" | "-Z" | "-C" => {
                     args.next();
                 }
                 "--" => break,
@@ -112,6 +112,8 @@ mod tests {
             &["cargo", "build"][..],
             &["/remote/bin/cargo", "+stable", "--quiet", "b"][..],
             &["cargo", "--config", "build.jobs=2", "build"][..],
+            &["cargo", "-C", "crates/api", "build"][..],
+            &["cargo", "-Ccrates/api", "c"][..],
         ] {
             let args: Vec<_> = args.iter().map(ToString::to_string).collect();
             assert!(find(&args).is_some());

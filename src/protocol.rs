@@ -38,6 +38,9 @@ pub struct RunRequest {
     pub root: String,
     #[serde(default)]
     pub cache_root: Option<String>,
+    /// Platform of the client executable, used only as a native tool fallback.
+    #[serde(default)]
+    pub client_target: Option<String>,
     pub cwd: String,
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,

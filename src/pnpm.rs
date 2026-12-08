@@ -11,7 +11,9 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::definitions::PnpmDefinition;
-use crate::paths::{canonicalize, map_value, path_string, require_within, resolve_output};
+use crate::paths::{
+    canonicalize, map_value, path_string, require_within, resolve_output, validate_collected_path,
+};
 use crate::protocol::RunRequest;
 
 struct OptionValue {
@@ -333,13 +335,27 @@ pub(crate) fn collect(request: &RunRequest, definition: &PnpmDefinition) -> Resu
         let metadata: Value = serde_json::from_slice(&fs::read(manifest)?)
             .with_context(|| format!("parse {}", manifest.display()))?;
         let mut patterns = definition.outputs.clone();
+        let mut entrypoints = Vec::new();
         for key in ["main", "module", "types", "typings", "bin", "exports"] {
             if let Some(value) = metadata.get(key) {
-                declared_paths(value, &mut patterns);
+                declared_paths(value, &mut entrypoints);
             }
         }
+        patterns.extend(entrypoints.into_iter().filter(|path| {
+            let trimmed = path.trim().trim_start_matches('/');
+            !trimmed.is_empty()
+                && !Path::new(trimmed)
+                    .components()
+                    .all(|part| matches!(part, Component::CurDir))
+        }));
         if let Some(declared) = metadata.get("files").and_then(Value::as_array) {
-            patterns.extend(declared.iter().filter_map(Value::as_str).map(str::to_owned));
+            patterns.extend(
+                declared
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|path| !path.trim().is_empty())
+                    .map(str::to_owned),
+            );
         }
         // pnpm mutates manifests/lockfiles for install/add/update/remove, and
         // scripts can do so too. Include native metadata when present.
@@ -590,9 +606,15 @@ impl OutputPattern {
             "pnpm collection does not support extglob pattern {pattern:?}; use ordinary globs or explicit output directories"
         );
         let exclude = pattern.starts_with('!');
-        let pattern = pattern.strip_prefix('!').unwrap_or(pattern);
+        let raw = pattern.strip_prefix('!').unwrap_or(pattern);
+        ensure!(
+            !raw.is_empty(),
+            "pnpm package output must stay within its package: {pattern:?}"
+        );
+        // Leading '/' in package.json "files" and workspace globs anchors to the package root.
+        let rooted = raw.trim_start_matches('/');
         let mut normalized = PathBuf::new();
-        for part in Path::new(pattern).components() {
+        for part in Path::new(rooted).components() {
             match part {
                 Component::Normal(value) => normalized.push(value),
                 Component::CurDir => {}
@@ -600,10 +622,6 @@ impl OutputPattern {
                 _ => anyhow::bail!("pnpm package output must stay within its package: {pattern:?}"),
             }
         }
-        ensure!(
-            !pattern.is_empty(),
-            "pnpm package output must stay within its package: {pattern:?}"
-        );
         let normalized = path_string(&normalized)?;
         let matcher = GlobBuilder::new(if normalized.is_empty() {
             "**"
@@ -624,8 +642,7 @@ impl OutputPattern {
 }
 
 fn select(root: &Path, path: &Path, files: &mut BTreeSet<String>) -> Result<()> {
-    require_within(&canonicalize(path)?, root)?;
-    files.insert(path_string(path.strip_prefix(root)?)?);
+    files.insert(validate_collected_path(root, path)?);
     Ok(())
 }
 
@@ -650,6 +667,7 @@ mod tests {
         let request = RunRequest {
             root: path_string(root)?,
             cache_root: None,
+            client_target: None,
             cwd: path_string(cwd)?,
             argv: strings(argv),
             env: BTreeMap::new(),
@@ -835,6 +853,28 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("within its package")
+        );
+        write(&root, "package.json", r#"{"files":["/../escape"]}"#);
+        assert!(
+            collected(&root, &root, &["pnpm", "build"])
+                .unwrap_err()
+                .to_string()
+                .contains("within its package")
+        );
+
+        // Empty or "." entrypoints must not fail or expand to whole-package "**",
+        // while package-root-anchored "/..." entries in "files" must work.
+        write(&root, "secret.env", "do-not-collect");
+        write(&root, "custom/public.js", "collect");
+        write(&root, "custom/private/key.js", "exclude");
+        write(
+            &root,
+            "package.json",
+            r#"{"main":"","types":".","exports":{".":"./"},"files":["/custom","!/custom/private",""]}"#,
+        );
+        assert_eq!(
+            collected(&root, &root, &["pnpm", "build"]).unwrap(),
+            ["custom/public.js", "package.json"]
         );
     }
 
