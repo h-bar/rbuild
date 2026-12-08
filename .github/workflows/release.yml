@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag matching Cargo.toml version (e.g. v0.1.0)'
+        description: 'Release tag matching Cargo.toml version (e.g. v0.0.1)'
         required: true
         type: string
 
@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, ubuntu-dev]
+    timeout-minutes: 30
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
@@ -51,11 +52,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: '12'
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm install --global pnpm@12
-      - run: sudo apt-get update && sudo apt-get install -y rsync
+      - name: Verify host prerequisites
+        run: |
+          command -v rsync
+          command -v python3
       - run: cargo fmt --all --check
       - run: bash -n scripts/setup-linux.sh
       - run: cargo test --locked
@@ -67,23 +73,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            native: true
-            file_pattern: 'Mach-O 64-bit.*arm64'
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            native: false
-            file_pattern: 'Mach-O 64-bit.*x86_64'
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
             native: true
             file_pattern: 'ELF 64-bit.*x86-64'
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            native: true
-            file_pattern: 'ELF 64-bit.*ARM aarch64'
-    runs-on: ${{ matrix.os }}
+          - target: aarch64-apple-darwin
+            native: false
+            file_pattern: 'Mach-O 64-bit.*arm64'
+          - target: x86_64-apple-darwin
+            native: false
+            file_pattern: 'Mach-O 64-bit.*x86_64'
+    runs-on: [self-hosted, linux, x64, ubuntu-dev]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -93,10 +93,26 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          RBUILD_MACOS_ENV: ${{ vars.RBUILD_MACOS_ENV }}
         run: |
           set -euo pipefail
           if [[ $TARGET == *-apple-darwin ]]; then
-            export MACOSX_DEPLOYMENT_TARGET=11.0
+            macos_env=''
+            for candidate in \
+              "${RBUILD_MACOS_ENV:-}" \
+              "$HOME/.local/share/rbuild/setup/macos-env.sh" \
+              "/opt/rbuild/setup/macos-env.sh"; do
+              if [[ -n $candidate && -f $candidate ]]; then
+                macos_env=$candidate
+                break
+              fi
+            done
+            if [[ -z $macos_env ]]; then
+              echo "Missing OSXCross macOS environment script. Run 'rbuild setup' or set repository variable RBUILD_MACOS_ENV." >&2
+              exit 1
+            fi
+            # shellcheck disable=SC1090
+            source "$macos_env"
           fi
           cargo build --release --locked --target "$TARGET"
       - name: Verify binary
@@ -133,12 +149,7 @@ jobs:
           for license in LICENSE LICENSE-* COPYING*; do
             cp "$license" "$stage/"
           done
-          tar_args=(-czf "dist/${stem}.tar.gz" -C dist "$stem")
-          if [[ $(uname -s) == Darwin ]]; then
-            COPYFILE_DISABLE=1 tar --no-xattrs "${tar_args[@]}"
-          else
-            tar "${tar_args[@]}"
-          fi
+          tar -czf "dist/${stem}.tar.gz" -C dist "$stem"
       - uses: actions/upload-artifact@v4
         with:
           name: rbuild-${{ matrix.target }}
@@ -147,7 +158,8 @@ jobs:
 
   publish:
     needs: [verify, build]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, ubuntu-dev]
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
