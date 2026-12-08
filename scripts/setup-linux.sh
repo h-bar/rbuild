@@ -6,19 +6,23 @@ OSXCROSS_REV=e713090b7f4d012a332217a4e8298aec03eacfe2
 
 usage() {
     cat <<'EOF'
-Usage: scripts/setup-linux.sh [options]   Run in an rbuild checkout on Linux.
+Usage: scripts/setup-linux.sh [options]   Internal Linux worker bootstrap (normally run via `rbuild setup`).
 
 Install native Linux build dependencies and a private Rust toolchain, then build
-and install the worker. With --sdk and --target, also build OSXCross and a macOS
-client using the Apple SDK supplied by the Mac setup command.
+and install the worker. With --sdk and --target, also build OSXCross using the
+Apple SDK supplied by `rbuild setup` on macOS.
 
   --check                  Report prerequisites and paths without changing anything
   --skip-packages          Use preinstalled dependencies; never invoke apt or sudo
   --prefix DIR             Setup/cache directory (default: ~/.local/share/rbuild/setup)
   --bin-dir DIR            Worker launcher directory (default: ~/.local/bin)
-  --runner PATH           Worker launcher path (overrides --bin-dir)
+  --runner PATH            Worker launcher path (overrides --bin-dir)
+  --source DIR             Local rbuild source checkout to build
+  --repo URL               Git repository URL to build when --source is omitted
+  --git-ref REF            Git ref to fetch from --repo (default: HEAD)
   --target TRIPLE          macOS target; repeatable (requires --sdk)
-  --toolchain NAME          Rust toolchain (default: stable; installed only if missing)
+  --build-client           Also cross-compile rbuild client binaries into <prefix>/dist
+  --toolchain NAME         Rust toolchain (default: stable; installed only if missing)
   --sdk ARCHIVE            Apple MacOSX*.sdk.tar.{xz,gz,bz2} SDK archive
   --sdk-sha256 HASH        Verify the transferred SDK archive
   --deployment-target VER  Minimum macOS version (default: 11.0)
@@ -27,7 +31,7 @@ client using the Apple SDK supplied by the Mac setup command.
 
 Automatic package installation supports Debian/Ubuntu and may prompt for sudo.
 Other Linux distributions can install the listed dependencies and use --skip-packages.
-Outputs: <prefix>/dist/<target>/rbuild, <prefix>/env.sh, <bin-dir>/rbuild.
+Outputs: <prefix>/bin/rbuild, <prefix>/env.sh, <bin-dir>/rbuild.
 EOF
 }
 
@@ -106,18 +110,23 @@ write_environment() {
 }
 
 main() {
-    local repo prefix bin_dir runner toolchain sdk deployment_target jobs check skip_packages
+    local repo repo_url git_ref prefix bin_dir runner toolchain sdk deployment_target jobs check skip_packages build_client
     local sdk_version sdk_hash cross source_dir target host stamp expected arch sdk_sha256
     local -a targets packages missing sudo_cmd pkg_missing
+    repo=''
     if [[ -n ${BASH_SOURCE[0]:-} ]]; then
-        repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-    else
-        repo=''
+        local script_root
+        script_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+        if [[ -f $script_root/Cargo.lock && -f $script_root/src/main.rs ]]; then
+            repo=$script_root
+        fi
     fi
+    repo_url=''
+    git_ref=HEAD
     prefix=$HOME/.local/share/rbuild/setup
     bin_dir=$HOME/.local/bin
     runner=''
-    toolchain=stable sdk='' sdk_sha256='' deployment_target=11.0 check=0 skip_packages=0
+    toolchain=stable sdk='' sdk_sha256='' deployment_target=11.0 check=0 skip_packages=0 build_client=0
     jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2')
     targets=()
     while [[ $# -gt 0 ]]; do
@@ -125,9 +134,13 @@ main() {
             -h|--help) usage; return ;;
             --check) check=1; shift ;;
             --skip-packages) skip_packages=1; shift ;;
+            --build-client) build_client=1; shift ;;
             --prefix) need_value "$@"; prefix=$2; shift 2 ;;
             --bin-dir) need_value "$@"; bin_dir=$2; shift 2 ;;
             --runner) need_value "$@"; runner=$2; shift 2 ;;
+            --source) need_value "$@"; repo=$2; shift 2 ;;
+            --repo) need_value "$@"; repo_url=$2; shift 2 ;;
+            --git-ref) need_value "$@"; git_ref=$2; shift 2 ;;
             --toolchain) need_value "$@"; toolchain=$2; shift 2 ;;
             --sdk) need_value "$@"; sdk=$2; shift 2 ;;
             --sdk-sha256) need_value "$@"; sdk_sha256=$2; shift 2 ;;
@@ -146,9 +159,13 @@ main() {
     [[ $deployment_target =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || die "invalid --deployment-target"
     [[ $toolchain =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die "invalid --toolchain"
     if [[ $check == 0 ]]; then
-        [[ -n $repo && -f $repo/Cargo.lock && -f $repo/src/main.rs ]] || die "run setup from an rbuild source checkout"
+        if [[ -n $repo ]]; then
+            [[ -f $repo/Cargo.lock && -f $repo/src/main.rs ]] || die "invalid rbuild source checkout: $repo"
+        elif [[ -z $repo_url ]]; then
+            die "provide --source <dir> or --repo <url> to build the Linux worker"
+        fi
         if [[ ${#targets[@]} != 0 && -z $sdk ]]; then
-            die "macOS targets require an Apple SDK supplied by the Mac setup command"
+            die "macOS targets require an Apple SDK supplied by 'rbuild setup' on macOS"
         fi
     fi
     [[ -z $sdk || ${#targets[@]} != 0 ]] || die "--sdk requires --target"
@@ -168,6 +185,10 @@ main() {
     fi
     packages=(build-essential curl ca-certificates rsync openssh-client file util-linux)
     local -a commands=(cc c++ make curl rsync ssh file flock sha256sum)
+    if [[ -z $repo && -n $repo_url ]]; then
+        packages+=(git)
+        commands+=(git)
+    fi
     if [[ -n $sdk || ${#targets[@]} != 0 ]]; then
         packages+=(clang cmake git patch sed tar gzip xz-utils bzip2 cpio
                    libxml2-dev libssl-dev zlib1g-dev liblzma-dev libbz2-dev)
@@ -205,9 +226,25 @@ main() {
     elif [[ ${#missing[@]} != 0 ]]; then
         die "missing prerequisites: ${missing[*]}"
     fi
-    mkdir -p -- "$prefix/downloads" "$prefix/bin" "$prefix/dist"
+    mkdir -p -- "$prefix/downloads" "$prefix/bin" "$prefix/dist" "$prefix/build" "$prefix/sources"
     exec 9> "$prefix/.setup.lock"
     flock -n 9 || die "another setup is using $prefix"
+    if [[ -z $repo ]]; then
+        local repo_hash checkout
+        repo_hash=$(printf '%s\0%s' "$repo_url" "$git_ref" | sha256sum)
+        repo_hash=${repo_hash%% *}
+        checkout=$prefix/sources/git-${repo_hash:0:12}
+        log "Fetching rbuild source from $repo_url ($git_ref)"
+        if [[ ! -d $checkout/.git ]]; then
+            git init "$checkout"
+            git -C "$checkout" remote add origin "$repo_url"
+        else
+            git -C "$checkout" remote set-url origin "$repo_url"
+        fi
+        git -C "$checkout" fetch --depth 1 origin "$git_ref"
+        git -C "$checkout" checkout --detach FETCH_HEAD
+        repo=$checkout
+    fi
     if [[ -n $sdk ]]; then
         sdk_hash=$(sha256sum -- "$sdk"); sdk_hash=${sdk_hash%% *}
         source_dir=$prefix/osxcross-${OSXCROSS_REV:0:12}-${sdk_hash:0:12}-$deployment_target
@@ -259,19 +296,37 @@ main() {
         --target "$host" --target-dir "$prefix/build"
     "$prefix/build/$host/release/rbuild" --version
     for target in "${targets[@]}"; do
-        log "Cross-compiling rbuild for $target"
-        (
-            # Use the new SDK while leaving the active worker's settings intact.
-            # shellcheck disable=SC1091
-            source "$prefix/macos-env.sh.new"
-            # shellcheck disable=SC1091
-            source "$prefix/env.sh.new"
-            cargo "+$toolchain" build --locked --release --jobs "$jobs" --manifest-path "$repo/Cargo.toml" \
-                --target "$target" --target-dir "$prefix/build"
-        )
-        file "$prefix/build/$target/release/rbuild"
-        file -b "$prefix/build/$target/release/rbuild" | grep -q 'Mach-O' || die "$target output is not a Mach-O binary"
-        atomic_install "$prefix/build/$target/release/rbuild" "$prefix/dist/$target/rbuild"
+        if [[ $build_client == 1 ]]; then
+            log "Cross-compiling rbuild for $target"
+            (
+                # Use the new SDK while leaving the active worker's settings intact.
+                # shellcheck disable=SC1091
+                source "$prefix/macos-env.sh.new"
+                # shellcheck disable=SC1091
+                source "$prefix/env.sh.new"
+                cargo "+$toolchain" build --locked --release --jobs "$jobs" --manifest-path "$repo/Cargo.toml" \
+                    --target "$target" --target-dir "$prefix/build"
+            )
+            file "$prefix/build/$target/release/rbuild"
+            file -b "$prefix/build/$target/release/rbuild" | grep -q 'Mach-O' || die "$target output is not a Mach-O binary"
+            atomic_install "$prefix/build/$target/release/rbuild" "$prefix/dist/$target/rbuild"
+        else
+            log "Verifying macOS cross-linker for $target"
+            local probe key cc_var
+            probe=$(mktemp "$prefix/build/.rbuild-probe.XXXXXX")
+            key=${target//-/_}
+            cc_var="CC_$key"
+            (
+                # shellcheck disable=SC1091
+                source "$prefix/macos-env.sh.new"
+                # shellcheck disable=SC1091
+                source "$prefix/env.sh.new"
+                printf 'int main(void) { return 0; }\n' | "${!cc_var}" -x c - -o "$probe"
+            )
+            file "$probe"
+            file -b "$probe" | grep -q 'Mach-O' || { rm -f -- "$probe"; die "$target probe is not a Mach-O binary"; }
+            rm -f -- "$probe"
+        fi
     done
     # Activate the worker only after both native and requested cross-builds succeed.
     atomic_install "$prefix/build/$host/release/rbuild" "$prefix/bin/rbuild"
@@ -286,7 +341,9 @@ main() {
     atomic_install "$prefix/launcher.new" "$runner"
     "$runner" --version
     log "Ready. Worker: $runner"
-    printf 'Client binaries: %s/dist/<target>/rbuild\n' "$prefix"
+    if [[ $build_client == 1 ]]; then
+        printf 'Client binaries: %s/dist/<target>/rbuild\n' "$prefix"
+    fi
     printf 'For direct Cargo cross-builds: source %q\n' "$prefix/env.sh"
     if [[ ${#targets[@]} != 0 ]]; then
         printf 'macOS binaries were linked and inspected on Linux; execution requires macOS.\n'

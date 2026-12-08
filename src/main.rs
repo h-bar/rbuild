@@ -15,6 +15,7 @@ fn main() {
 
     let result = match args.as_slice() {
         [arg] if arg == "worker" => rbuild::worker::run().map(|()| 0),
+        [first, rest @ ..] if first == "setup" => rbuild::setup::run(rest),
         [arg] if arg == "--version" || arg == "-V" => {
             println!("rbuild {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
@@ -45,7 +46,7 @@ fn main() {
 
 fn print_help() {
     println!(
-        "rbuild {}\n\nUsage: rbuild <program> [arguments...]\n\nSync the project and configured environment, execute the supplied command\nonce remotely, then collect the tool-defined outputs after success.\n\nProject configuration: rbuild.toml\nInput exclusions: .rbuildignore\n\nInternal runner: rbuild worker",
+        "rbuild {}\n\nUsage:\n  rbuild <program> [arguments...]\n  rbuild -- <program> [arguments...]\n  rbuild setup [options]\n\nSync the project and configured environment, execute the supplied command\nonce remotely, then collect the tool-defined outputs after success.\n\nProject configuration: rbuild.toml\nInput exclusions: .rbuildignore\n\nSubcommands:\n  setup     Provision a remote Linux worker (and macOS cross-toolchain from macOS)\n  worker    Internal remote runner",
         env!("CARGO_PKG_VERSION")
     );
 }

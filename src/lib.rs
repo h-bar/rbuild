@@ -10,6 +10,7 @@ mod locations;
 pub mod paths;
 mod pnpm;
 pub mod protocol;
+pub mod setup;
 pub mod sync;
 pub mod worker;
 mod workspace;

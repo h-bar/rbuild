@@ -52,13 +52,15 @@ target. pnpm scripts and unknown commands receive no inferred target.
 ## Setup
 
 Setup is an explicit bootstrap operation, separate from normal command execution.
-Run `scripts/setup.sh` on the client. On macOS it reads the configured Linux host,
-packages the selected Apple SDK (installed locally or extracted from a downloaded
-Command Line Tools `.dmg`/`.pkg`), and provisions a native Linux worker plus the
-cross-toolchain for that Mac's architecture. It accepts Apple SDKs only. It
-downloads the cross-built client, checks its architecture and starts it on the Mac
-before replacing the installed client. On Linux the same entry point provisions
-native worker support on the current machine without adding a macOS toolchain.
+Run `rbuild setup` on the client (use `rbuild -- setup ...` to execute a remote
+command literally named `setup`). On macOS it reads the configured Linux host
+from `rbuild.toml` (or `--host`), packages the selected Apple SDK (installed
+locally or extracted from a downloaded Command Line Tools `.dmg`/`.pkg`), and
+provisions a native Linux worker plus the cross-toolchain for that Mac's
+architecture. It accepts Apple SDKs only and verifies the cross-linker produces
+a Mach-O executable before activating the worker. On Linux the same subcommand
+provisions native worker support on the current machine without adding a macOS
+toolchain.
 
 The worker launcher loads managed Rust and target-specific SDK/linker defaults
 for non-interactive SSH. Setup does not rewrite shell startup files, global Cargo
