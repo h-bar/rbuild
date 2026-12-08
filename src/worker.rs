@@ -371,6 +371,15 @@ impl Process {
             let _ = self.child.wait();
             self.reaped = true;
         }
+        // Wait briefly for killed descendants in the process group to exit and be reaped.
+        for _ in 0..20 {
+            let alive = unsafe { libc::kill(-group, 0) } == 0
+                || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            if !alive {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -865,7 +874,19 @@ mod tests {
         drop(output);
         let error = handle.join().unwrap().unwrap_err();
         assert!(error.to_string().contains("client connection closed"));
-        assert_eq!(unsafe { libc::kill(grandchild, 0) }, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        let mut gone = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(grandchild, 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            gone,
+            "grandchild {grandchild} remained alive after transport disconnect"
+        );
     }
 }
