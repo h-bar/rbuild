@@ -114,8 +114,8 @@ jobs:
             macos_env=''
             for candidate in \
               "${RBUILD_MACOS_ENV:-}" \
-              "$HOME/.local/share/rbuild/setup/macos-env.sh" \
-              "/opt/rbuild/setup/macos-env.sh"; do
+              "/opt/osxcross/env.sh" \
+              "$HOME/.local/share/rbuild/setup/macos-env.sh"; do
               if [[ -n $candidate && -f $candidate ]]; then
                 macos_env=$candidate
                 break
