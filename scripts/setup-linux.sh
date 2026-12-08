@@ -61,6 +61,18 @@ default_env() {
     printf 'if [[ ! ${%s+x} ]]; then export %s=%q; fi\n' "$1" "$1" "$2"
 }
 
+find_macos_compiler() {
+    local bin_dir=$1 arch=$2 candidate match=''
+    for candidate in "$bin_dir/$arch-apple-darwin"*-clang; do
+        [[ -x $candidate ]] || continue
+        [[ $(basename -- "$candidate") =~ ^${arch}-apple-darwin[0-9]+(\.[0-9]+)*-clang$ ]] || continue
+        [[ -z $match ]] || return 1
+        match=$candidate
+    done
+    [[ -n $match ]] || return 1
+    printf '%s\n' "$match"
+}
+
 write_environment() {
     local output=$1 target arch compiler key
     {
@@ -75,13 +87,15 @@ write_environment() {
     } > "$output"
     [[ -n $sdk ]] || return 0
     {
+        # OSXCross clang wrappers rely on PATH to resolve <triple>-ld and helper tools.
+        # shellcheck disable=SC2016
+        printf 'export PATH="$PATH":%q\n' "$cross/bin"
         default_env SDKROOT "$cross/SDK/MacOSX$sdk_version.sdk"
         default_env MACOSX_DEPLOYMENT_TARGET "$deployment_target"
         for target in aarch64-apple-darwin x86_64-apple-darwin; do
             arch=${target%%-*}
             [[ $arch != aarch64 ]] || arch=arm64
-            compiler=$(find "$cross/bin" -maxdepth 1 -name "$arch-apple-darwin*-clang" -print)
-            [[ -n $compiler && $compiler != *$'\n'* && -x $compiler ]] || die "cannot identify $target compiler in $cross/bin"
+            compiler=$(find_macos_compiler "$cross/bin" "$arch") || die "cannot identify $target compiler in $cross/bin"
             key=${target//-/_}
             default_env "CARGO_TARGET_$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')_LINKER" "$compiler"
             default_env "CC_$key" "$compiler"

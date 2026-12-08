@@ -153,6 +153,37 @@ class SetupTests(unittest.TestCase):
         subprocess.run(["bash", "-c", command, "test", ROOT / "scripts/setup-linux.sh"],
                        env=environment, check=True)
 
+    def test_find_macos_compiler_ignores_cmake_clang_wrappers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            prefix = Path(temporary) / "setup"
+            cross = prefix / "osxcross/target"
+            bin_dir = cross / "bin"
+            bin_dir.mkdir(parents=True)
+            for name in (
+                "arm64-apple-darwin27.2-clang",
+                "arm64-apple-darwin27.2-cmake-clang",
+                "x86_64-apple-darwin27.2-clang",
+                "x86_64-apple-darwin27.2-cmake-clang",
+            ):
+                tool = bin_dir / name
+                tool.write_text("#!/bin/sh\n")
+                tool.chmod(0o755)
+            command = '''source "$1"
+                prefix="$2"
+                toolchain=stable
+                sdk=/fake/MacOSX27.2.sdk.tar.gz
+                sdk_version=27.2
+                deployment_target=12.0
+                cross="$3"
+                write_environment "$prefix/env.sh.new"
+                source "$prefix/macos-env.sh.new"
+                test "$CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER" = "$3/bin/arm64-apple-darwin27.2-clang"
+                test "$CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER" = "$3/bin/x86_64-apple-darwin27.2-clang"
+                case ":$PATH:" in *":$3/bin:"*) ;; *) exit 1 ;; esac
+            '''
+            subprocess.run(["bash", "-c", command, "test", ROOT / "scripts/setup-linux.sh", prefix, cross],
+                           check=True)
+
     def test_invalid_deployment_target_fails_before_upload(self):
         args = type("Args", (), {"deployment_target": "10.15"})()
         with patch.object(setup, "upload") as upload:
