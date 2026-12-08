@@ -16,24 +16,36 @@ commands or collection lists.
 
 ## Build and install
 
-For automatic setup, run this from an rbuild checkout on your **Mac**:
+Download a prebuilt archive (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
+`x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-gnu`) from
+[GitHub Releases](https://github.com/h-bar/rbuild/releases), or install via Cargo:
 
 ```sh
-./scripts/setup.sh --check
-./scripts/setup.sh
-# Or: just setup
+cargo install --locked --git https://github.com/h-bar/rbuild.git
+# Or from a local checkout:
+cargo install --locked --path .
+# Or with cargo-binstall (once published/tagged):
+cargo binstall rbuild
 ```
 
-Mac setup requires Python 3.9+ (included with Apple Command Line Tools), SSH
-access to the Linux host in `rbuild.toml`,
-and an Apple macOS SDK. It uses the SDK selected by `xcrun` by default. To use
-downloaded Apple Command Line Tools instead, supply the installer archive:
+Then provision your remote Linux build host from your **Mac**:
 
 ```sh
-./scripts/setup.sh --clt-archive ~/Downloads/Command_Line_Tools.dmg
+rbuild setup --check
+rbuild setup
+# Or specify the host explicitly (without rbuild.toml):
+rbuild setup --host ubuntu-dev
+```
+
+Mac setup requires SSH access to the Linux host and an Apple macOS SDK. It uses
+the SDK selected by `xcrun` by default. To use downloaded Apple Command Line
+Tools instead, supply the installer archive:
+
+```sh
+rbuild setup --clt-archive ~/Downloads/Command_Line_Tools.dmg
 # A .pkg installer or an installed SDK directory is also supported:
-./scripts/setup.sh --clt-archive ~/Downloads/Command_Line_Tools.pkg
-./scripts/setup.sh --sdk /path/to/MacOSX.sdk
+rbuild setup --clt-archive ~/Downloads/Command_Line_Tools.pkg
+rbuild setup --sdk /path/to/MacOSX.sdk
 ```
 
 The archive is expanded on the Mac without installing Command Line Tools or
@@ -41,14 +53,13 @@ changing `xcode-select`. Setup selects its newest macOS SDK. It uses **Apple SDK
 only**, requires SDK version 11 or newer, and never downloads an alternative SDK.
 Obtain CLT installers from [Apple Developer Downloads](https://developer.apple.com/download/all/).
 
-The Mac setup command:
+`rbuild setup` on macOS:
 
-1. Packages and caches the Apple SDK, then transfers it and the rbuild sources over SSH.
+1. Packages and caches the Apple SDK, then transfers it over SSH.
 2. Installs Linux build packages, a private Rust toolchain, and a pinned OSXCross revision.
-3. Builds the native Linux worker and a macOS client matching the Mac's architecture.
-4. Installs the remote worker launcher with its Rust, SDK, and linker environment.
-5. Downloads the macOS client, checks its architecture, runs `--version` on the Mac,
-   and installs it at `~/.local/bin/rbuild`.
+3. Builds the native Linux worker (from the current checkout / `--source`, or by fetching `--repo`).
+4. Verifies the macOS cross-linker produces a Mach-O executable for your Mac's architecture.
+5. Installs the remote worker launcher with its Rust, SDK, and linker environment.
 
 Debian/Ubuntu package installation uses `apt-get` and may prompt for the remote
 user's sudo password. Run setup in a terminal. `--skip-packages` uses preinstalled
@@ -64,16 +75,21 @@ Remote `CARGO_HOME` remains available to normal worker commands; the bootstrap's
 private Cargo download/build caches are used only during setup.
 
 Use `--host` to override `remote.host`, `--remote-prefix` to choose a remote
-installation directory, or `--bin-dir` for the local client location. An explicit
-`remote.runner` must be an absolute path or start with `~/`; setup installs the
-launcher there. `--toolchain` selects a Rust version and `--deployment-target`
-sets the minimum supported macOS version within the SDK's supported range.
-Setup validates execution on the current Mac; test older deployment versions
-separately. See `./scripts/setup.sh --help` for all options.
+installation directory, or `--runner` to override the remote worker launcher path
+(must be an absolute path or start with `~/`). `--toolchain` selects a Rust
+version and `--deployment-target` sets the minimum supported macOS version within
+the SDK's supported range. See `rbuild setup --help` for all options.
 
-On a **Linux** machine, `./scripts/setup.sh` installs native Linux worker support
-on that machine. It does not install macOS targets, an SDK, or OSXCross. macOS
+On a **Linux** machine, `rbuild setup` installs native Linux worker support on
+that machine. It does not install macOS targets, an SDK, or OSXCross. macOS
 cross-compilation setup belongs to the Mac client that needs it.
+
+To execute a remote command literally named `setup` or `worker`, separate it with
+`--`:
+
+```sh
+rbuild -- setup --flag
+```
 
 For manual installation, build the client on the Mac and the runner on Linux:
 
@@ -417,7 +433,6 @@ directories into subsequent workspaces.
 ```sh
 cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
-python3 -B -m unittest discover -s tests -p 'test_setup.py'
 ```
 
 End-to-end tests require rsync, Python 3, Git, Cargo, Node.js, pnpm (10.26+ or 12),
@@ -426,8 +441,21 @@ They use a local SSH substitute to exercise the complete client/runner flow
 with real rsync, without requiring a
 configured SSH server. See [DESIGN.md](DESIGN.md) for the behavior contract.
 
-Setup tests require Python 3.9+. They test orchestration with temporary SDK
-fixtures and mocked installers; they do not provision a real cross-toolchain.
+Setup tests are included in `cargo test --locked`. They test orchestration with
+temporary SDK fixtures and mocked installers; they do not provision a real
+cross-toolchain.
+
+### Releasing
+
+Pushing a version tag matching `Cargo.toml` triggers `.github/workflows/release.yml`,
+which runs the test and lint checks, builds release archives for macOS (`arm64`,
+`x86_64`) and Linux (`x86_64`, `aarch64`), generates `SHA256SUMS.txt`, and publishes
+the GitHub Release:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 Adding support for another build tool includes choosing its native cache policy
 in `definitions/commands.toml` and implementing that policy alongside the tool's

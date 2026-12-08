@@ -3,6 +3,7 @@ name = "rbuild"
 version = "0.1.0"
 edition = "2024"
 description = "Run a command remotely and collect tool-defined outputs"
+repository = "https://github.com/h-bar/rbuild"
 
 [dependencies]
 anyhow = "1"
@@ -21,3 +22,8 @@ walkdir = "2"
 [profile.release]
 lto = "thin"
 strip = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
