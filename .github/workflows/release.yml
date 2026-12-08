@@ -179,6 +179,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - name: Clean dist directory
+        run: rm -rf dist
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -193,17 +195,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GODEBUG: http2client=0
           TAG: ${{ needs.verify.outputs.tag }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/rbuild-*.tar.gz dist/SHA256SUMS.txt --clobber
-          else
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
             args=(
               release create "$TAG"
-              dist/rbuild-*.tar.gz
-              dist/SHA256SUMS.txt
               --title "rbuild $TAG"
               --generate-notes
             )
@@ -212,3 +211,16 @@ jobs:
             fi
             gh "${args[@]}"
           fi
+          for asset in dist/rbuild-*.tar.gz dist/SHA256SUMS.txt; do
+            echo "Uploading $asset"
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "$asset" --clobber; then
+                break
+              fi
+              if [[ $attempt == 3 ]]; then
+                echo "Failed to upload $asset after 3 attempts" >&2
+                exit 1
+              fi
+              sleep 5
+            done
+          done
