@@ -119,8 +119,10 @@ fn rsync(project: &Project, preserve_times: bool) -> Result<Command> {
     // the remote worker's clock, avoiding cross-host clock skew and 1-second
     // openrsync mtime truncation against shared native build caches. Downloads
     // use -c (--checksum) so page-aligned binaries rebuilt within the same
-    // whole second are never skipped by rsync's size+mtime quick check.
-    let flags = if preserve_times { "-rlptc0" } else { "-rlp0" };
+    // whole second are never skipped by rsync's size+mtime quick check. Both
+    // directions enable -z (--compress) to reduce transfer time over slower
+    // network links.
+    let flags = if preserve_times { "-rlptcz0" } else { "-rlpz0" };
     let remote_shell =
         "sh -c 'shift; exec ssh -T -- \"$RBUILD_RSYNC_HOST\" \"$RBUILD_RSYNC_PREFIX $*\"' --";
     command
@@ -218,5 +220,32 @@ mod tests {
         assert!(excluded[0].directory);
         assert_eq!(excluded[1].path, b"other.txt");
         assert!(!excluded[1].directory);
+    }
+
+    #[test]
+    fn rsync_enables_compression_for_uploads_and_downloads() {
+        let project = Project {
+            root: std::path::PathBuf::from("/tmp/project"),
+            config: crate::config::ProjectConfig {
+                remote: crate::config::RemoteConfig {
+                    host: "example-host".to_string(),
+                    root: Some("/remote/workspace".to_string()),
+                    runner: "~/.local/bin/rbuild".to_string(),
+                },
+                env: Default::default(),
+            },
+        };
+        let upload_args: Vec<_> = rsync(&project, false)
+            .unwrap()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let download_args: Vec<_> = rsync(&project, true)
+            .unwrap()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(upload_args.first().map(String::as_str), Some("-rlpz0"));
+        assert_eq!(download_args.first().map(String::as_str), Some("-rlptcz0"));
     }
 }
