@@ -83,6 +83,9 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             native: true
             file_pattern: 'ELF 64-bit.*x86-64'
+          - target: aarch64-unknown-linux-musl
+            native: false
+            file_pattern: 'ELF 64-bit.*ARM aarch64.*statically linked'
           - target: aarch64-apple-darwin
             native: false
             file_pattern: 'Mach-O 64-bit.*arm64'
@@ -110,7 +113,12 @@ jobs:
           RBUILD_MACOS_ENV: ${{ vars.RBUILD_MACOS_ENV }}
         run: |
           set -euo pipefail
-          if [[ $TARGET == *-apple-darwin ]]; then
+          if [[ $TARGET == aarch64-unknown-linux-musl ]]; then
+            host=$(rustc -vV | sed -n 's/^host: //p')
+            ld_path="$(rustc --print sysroot)/lib/rustlib/$host/bin/gcc-ld/ld.lld"
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=clang
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-arg=--target=aarch64-unknown-linux-musl -C link-arg=--ld-path=$ld_path"
+          elif [[ $TARGET == *-apple-darwin ]]; then
             macos_env=''
             for candidate in \
               "${RBUILD_MACOS_ENV:-}" \

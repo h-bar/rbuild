@@ -17,7 +17,7 @@ commands or collection lists.
 ## Build and install
 
 Download a prebuilt archive (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
-or `x86_64-unknown-linux-gnu`) from
+`x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-musl`) from
 [GitHub Releases](https://github.com/h-bar/rbuild/releases), or install via Cargo:
 
 ```sh
@@ -449,8 +449,9 @@ cross-toolchain.
 
 Pushing a version tag matching `Cargo.toml` triggers `.github/workflows/release.yml`
 on the `[self-hosted, linux, x64, ubuntu-dev]` runner, which runs tests and lint
-checks, builds Linux (`x86_64`) and macOS (`aarch64`, `x86_64`, via OSXCross)
-release archives, generates `SHA256SUMS.txt`, and publishes the GitHub Release:
+checks, builds Linux (`x86_64`, `aarch64` static musl) and macOS (`aarch64`,
+`x86_64`, via OSXCross) release archives, generates `SHA256SUMS.txt`, and
+publishes the GitHub Release:
 
 ```sh
 git tag v0.0.1
