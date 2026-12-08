@@ -1,6 +1,6 @@
 [package]
 name = "rbuild"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 description = "Run a command remotely and collect tool-defined outputs"
 repository = "https://github.com/h-bar/rbuild"
