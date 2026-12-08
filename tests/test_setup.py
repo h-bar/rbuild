@@ -161,6 +161,21 @@ class SetupTests(unittest.TestCase):
                                 (Path("/SDK"), "27.2", "12.0"), Path("/cache"))
             upload.assert_not_called()
 
+    def test_fallback_toml_loader_supports_system_python_39(self):
+        sample = """
+        # Comment before table
+        [remote]
+        host = "ubuntu-dev" # inline comment
+        runner = '~/.local/bin/rbuild # literal'
+
+        [env.set]
+        CARGO_TARGET_DIR = "target/ubuntu-dev"
+        """
+        with patch.object(setup, "tomllib", None):
+            parsed = setup.load_remote_config(sample)
+        self.assertEqual(parsed["host"], "ubuntu-dev")
+        self.assertEqual(parsed["runner"], "~/.local/bin/rbuild # literal")
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux bootstrap integration")
     def test_native_bootstrap_uses_no_sdk_and_only_activates_after_success(self):
         for fail in (False, True):

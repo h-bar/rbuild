@@ -24,7 +24,8 @@ For automatic setup, run this from an rbuild checkout on your **Mac**:
 # Or: just setup
 ```
 
-Mac setup requires Python 3.11+, SSH access to the Linux host in `rbuild.toml`,
+Mac setup requires Python 3.9+ (included with Apple Command Line Tools), SSH
+access to the Linux host in `rbuild.toml`,
 and an Apple macOS SDK. It uses the SDK selected by `xcrun` by default. To use
 downloaded Apple Command Line Tools instead, supply the installer archive:
 
@@ -425,7 +426,7 @@ They use a local SSH substitute to exercise the complete client/runner flow
 with real rsync, without requiring a
 configured SSH server. See [DESIGN.md](DESIGN.md) for the behavior contract.
 
-Setup tests require Python 3.11+. They test orchestration with temporary SDK
+Setup tests require Python 3.9+. They test orchestration with temporary SDK
 fixtures and mocked installers; they do not provision a real cross-toolchain.
 
 Adding support for another build tool includes choosing its native cache policy

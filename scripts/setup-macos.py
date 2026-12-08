@@ -19,9 +19,63 @@ import tempfile
 try:
     import tomllib
 except ImportError:
-    sys.exit("setup: Python 3.11 or newer is required to read rbuild.toml")
+    tomllib = None
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_remote_config(text):
+    if tomllib is not None:
+        return tomllib.loads(text).get("remote", {})
+    remote = {}
+    section = ""
+    for line_no, raw in enumerate(text.splitlines(), 1):
+        line = strip_toml_comment(raw).strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if "=" not in line:
+            raise ValueError(f"invalid TOML at line {line_no}")
+        key, value = (part.strip() for part in line.split("=", 1))
+        target_key = None
+        if section == "remote" and key in ("host", "runner", "root"):
+            target_key = key
+        elif not section and key in ("remote.host", "remote.runner", "remote.root"):
+            target_key = key.split(".", 1)[1]
+        if target_key is not None:
+            remote[target_key] = parse_toml_string(value, line_no)
+    return remote
+
+
+def strip_toml_comment(line):
+    quote = None
+    escaped = False
+    for index, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+            continue
+        if ch == "#" and quote is None:
+            return line[:index]
+    return line
+
+
+def parse_toml_string(value, line_no):
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1]
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return json.loads(value)
+    raise ValueError(f"expected quoted string in rbuild.toml at line {line_no}")
 
 
 def run(args, **kwargs):
@@ -34,8 +88,14 @@ def capture(args):
 
 
 def digest(path):
+    hasher = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def version_tuple(value):
@@ -238,8 +298,8 @@ def main():
     for tool in ["ssh", "rsync", "file"] + sdk_tools:
         if not shutil.which(tool):
             parser.error(f"missing {tool}; install Apple's Command Line Tools or Xcode")
-    config = tomllib.loads(args.config.read_text()) if args.config.exists() else {}
-    host = args.host or config.get("remote", {}).get("host")
+    remote = load_remote_config(args.config.read_text()) if args.config.exists() else {}
+    host = args.host or remote.get("host")
     if not host or host.startswith("-") or any(c.isspace() or c == "\0" for c in host):
         parser.error("provide --host or a valid remote.host in rbuild.toml")
     operating_system, home = probe_remote(host)
@@ -248,7 +308,7 @@ def main():
     prefix = expand_remote(args.remote_prefix, home)
     if any(c.isspace() for c in prefix):
         parser.error("remote prefix must not contain whitespace (OSXCross requirement)")
-    runner = expand_remote(config.get("remote", {}).get("runner", "~/.local/bin/rbuild"), home)
+    runner = expand_remote(remote.get("runner", "~/.local/bin/rbuild"), home)
     print(f"Client target: {target}\nRemote: {host}\nPrefix: {prefix}\nWorker: {runner}")
     info = None
     if args.clt_archive:
