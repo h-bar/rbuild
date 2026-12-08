@@ -156,12 +156,13 @@ jobs:
           set -euo pipefail
           stem="rbuild-${TAG}-${TARGET}"
           stage="dist/$stem"
+          rm -rf "$stage" "dist/${stem}.tar.gz"
           mkdir -p "$stage"
           install -m 755 "target/$TARGET/release/rbuild" "$stage/rbuild"
           cp README.md "$stage/"
           shopt -s nullglob
-          for license in LICENSE LICENSE-* COPYING*; do
-            cp "$license" "$stage/"
+          for license in LICENSE* COPYING*; do
+            [[ -f $license ]] && cp "$license" "$stage/"
           done
           tar -czf "dist/${stem}.tar.gz" -C dist "$stem"
       - uses: actions/upload-artifact@v4
