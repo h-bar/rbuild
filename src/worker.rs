@@ -528,6 +528,8 @@ impl Pty {
         let mut master = -1;
         let mut slave = -1;
         let mut size = *size;
+        // macOS `libc::openpty` takes `*mut winsize` while Linux takes `*const winsize`.
+        #[allow(clippy::unnecessary_mut_passed)]
         let result = unsafe {
             libc::openpty(
                 &mut master,
