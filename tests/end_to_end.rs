@@ -579,6 +579,7 @@ sys.stdout.buffer.write(sys.stdin.buffer.read())
 "#,
     );
     let args = [
+        "--remote",
         "literal-io",
         "a b",
         "$(touch SHOULD_NOT_EXIST)",
@@ -603,7 +604,7 @@ sys.stdout.buffer.write(sys.stdin.buffer.read())
     assert_eq!(output.stdout, b"input\x00\xff\n");
     assert_eq!(
         serde_json::from_slice::<Vec<String>>(&output.stderr).unwrap(),
-        args[1..]
+        args[2..]
     );
     assert!(!fixture.remote.join("SHOULD_NOT_EXIST").exists());
 }
@@ -621,7 +622,7 @@ time.sleep(60)
 "#,
     );
     let mut child = fixture
-        .command(&["ignore-stdin"])
+        .command(&["--remote", "ignore-stdin"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1348,7 +1349,12 @@ wait
 "#,
     );
     let mut child = fixture
-        .command(&["--", "spawn-grandchild", pid_file.to_str().unwrap()])
+        .command(&[
+            "--remote",
+            "--",
+            "spawn-grandchild",
+            pid_file.to_str().unwrap(),
+        ])
         .spawn()
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1474,4 +1480,205 @@ fn cargo_supports_help_chdir_and_nested_symlink_rejection() {
     assert!(!escaped.status.success());
     let stderr = String::from_utf8_lossy(&escaped.stderr);
     assert!(stderr.contains("outside the project root"), "{stderr}");
+}
+
+#[test]
+fn local_flag_and_env_run_directly_without_ssh_and_ignore_rbuild_toml() {
+    let fixture = Fixture::new();
+    let ssh_log = fixture._temp.path().join("ssh.log");
+
+    // `--local` executes in the local checkout without SSH, ignores rbuild.toml
+    // (`RUST_BACKTRACE = "project-value"`), and emits no fallback notice.
+    let local_build = fixture
+        .command(&["--local", "cargo", "build"])
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .env("UNFORWARDED_SECRET", "visible-locally")
+        .output()
+        .unwrap();
+    success(&local_build);
+    assert!(!ssh_log.exists(), "local execution must not invoke ssh");
+    assert_eq!(local_build.stdout, b"native stdout\x00\xff\n");
+    assert_eq!(local_build.stderr, b"native stderr\x00\xfe\n");
+    let record = fixture.invocations().pop().unwrap();
+    assert_eq!(
+        PathBuf::from(record["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        fixture.local.canonicalize().unwrap()
+    );
+    assert_eq!(record["backtrace"], "local-value");
+    assert_eq!(record["unforwarded"], "visible-locally");
+    assert!(record["base"].is_null());
+
+    // `RBUILD_LOCAL=1` also runs locally without SSH or notice.
+    let env_local = fixture
+        .command(&["cargo", "check"])
+        .env("RBUILD_LOCAL", "1")
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&env_local);
+    assert!(!ssh_log.exists());
+    assert!(env_local.stderr.is_empty());
+
+    // CLI `--remote` takes precedence over `RBUILD_LOCAL=1`.
+    let remote_override = fixture
+        .command(&["--remote", "cargo", "check"])
+        .env("RBUILD_LOCAL", "1")
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&remote_override);
+    assert!(ssh_log.exists(), "--remote must override RBUILD_LOCAL");
+    let remote_record = fixture.invocations().pop().unwrap();
+    assert_eq!(remote_record["backtrace"], "project-value");
+    assert_eq!(remote_record["base"], "remote-default");
+
+    // CLI `--local` takes precedence over `RBUILD_LOCAL=0` and works even when
+    // no `rbuild.toml` exists (or when it is malformed).
+    let no_config_dir = fixture._temp.path().join("no-config");
+    fs::create_dir(&no_config_dir).unwrap();
+    fs::write(no_config_dir.join("rbuild.toml"), "not valid toml = [[[").unwrap();
+    executable(
+        &fixture.bin.join("local-probe"),
+        "#!/usr/bin/env python3\nimport os, sys\nprint(os.getcwd())\nprint(os.getenv('RUST_BACKTRACE'))\nsys.exit(int(sys.argv[1]))\n",
+    );
+    let probe = fixture
+        .command(&["--local", "local-probe", "9"])
+        .current_dir(&no_config_dir)
+        .env("RBUILD_LOCAL", "0")
+        .output()
+        .unwrap();
+    assert_eq!(probe.status.code(), Some(9));
+    assert!(probe.stderr.is_empty());
+    let stdout = String::from_utf8(probe.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(
+        PathBuf::from(lines[0]).canonicalize().unwrap(),
+        no_config_dir.canonicalize().unwrap()
+    );
+    assert_eq!(lines[1], "local-value");
+
+    // Conflicting `--local` and `--remote` flags fail with usage exit code 2.
+    let conflict = fixture.run(&["--local", "--remote", "cargo", "check"]);
+    assert_eq!(conflict.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(stderr.contains("--local and --remote"), "{stderr}");
+}
+
+#[test]
+fn unsupported_command_runs_locally_with_notice_unless_remote_or_local_is_explicit() {
+    let fixture = Fixture::new();
+    let ssh_log = fixture._temp.path().join("ssh.log");
+    executable(
+        &fixture.bin.join("custom-tool"),
+        r#"#!/usr/bin/env python3
+import json, os, sys
+print(json.dumps({
+    'argv': sys.argv[1:],
+    'cwd': os.getcwd(),
+    'backtrace': os.getenv('RUST_BACKTRACE'),
+    'base': os.getenv('RBUILD_REMOTE_BASE'),
+}))
+"#,
+    );
+
+    // Unsupported command falls back to local execution with a stderr notice,
+    // keeps stdout clean, ignores rbuild.toml, and never opens SSH.
+    let fallback = fixture
+        .command(&["custom-tool", "--remote", "arg"])
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&fallback);
+    assert!(!ssh_log.exists(), "fallback must not invoke ssh");
+    let stderr = String::from_utf8(fallback.stderr).unwrap();
+    assert!(
+        stderr.contains("rbuild: unsupported command \"custom-tool\"; running locally"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--remote"), "{stderr}");
+    let info: Value = serde_json::from_slice(&fallback.stdout).unwrap();
+    assert_eq!(info["argv"], serde_json::json!(["--remote", "arg"]));
+    assert_eq!(
+        PathBuf::from(info["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        fixture.local.canonicalize().unwrap()
+    );
+    assert_eq!(info["backtrace"], "local-value");
+    assert!(info["base"].is_null());
+
+    // Unsupported cargo subcommand includes the subcommand name in the notice
+    // and works even without rbuild.toml.
+    let no_config_dir = fixture._temp.path().join("unconfigured");
+    fs::create_dir(&no_config_dir).unwrap();
+    fs::write(
+        no_config_dir.join("Cargo.toml"),
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let cargo_fmt = fixture
+        .command(&["cargo", "fmt", "--check"])
+        .current_dir(&no_config_dir)
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&cargo_fmt);
+    assert!(!ssh_log.exists());
+    let fmt_stderr = String::from_utf8_lossy(&cargo_fmt.stderr);
+    assert!(
+        fmt_stderr.contains("rbuild: unsupported command \"cargo fmt\"; running locally"),
+        "{fmt_stderr}"
+    );
+    let fmt_record = fixture.invocations().pop().unwrap();
+    assert_eq!(fmt_record["argv"], serde_json::json!(["fmt", "--check"]));
+    assert_eq!(
+        PathBuf::from(fmt_record["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        no_config_dir.canonicalize().unwrap()
+    );
+
+    // Explicit `--local` or `RBUILD_LOCAL=1` runs unsupported commands without a notice.
+    for (args, env_local) in [
+        (&["--local", "custom-tool", "x"][..], None),
+        (&["custom-tool", "x"][..], Some("1")),
+    ] {
+        let mut command = fixture.command(args);
+        command.env("RBUILD_TEST_SSH_LOG", &ssh_log);
+        if let Some(value) = env_local {
+            command.env("RBUILD_LOCAL", value);
+        }
+        let output = command.output().unwrap();
+        success(&output);
+        assert!(!ssh_log.exists());
+        assert!(
+            output.stderr.is_empty(),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Explicit `--remote` forces the unsupported command onto the remote host
+    // with rbuild.toml environment settings and no fallback notice.
+    let forced_remote = fixture
+        .command(&["--remote", "custom-tool", "hello"])
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&forced_remote);
+    assert!(
+        ssh_log.exists(),
+        "--remote must run unsupported commands remotely"
+    );
+    assert!(
+        forced_remote.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&forced_remote.stderr)
+    );
+    let remote_info: Value = serde_json::from_slice(&forced_remote.stdout).unwrap();
+    assert_eq!(remote_info["argv"], serde_json::json!(["hello"]));
+    assert_eq!(remote_info["backtrace"], "project-value");
+    assert_eq!(remote_info["base"], "remote-default");
 }

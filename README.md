@@ -1,18 +1,33 @@
 # rbuild
 
-Sync a local project and the environment a command needs to a remote machine,
-execute the supplied command once, and collect tool-defined outputs after success.
+**Remote build offloading that collects only built artifacts back to your local
+project — not a general-purpose remote command execution system.**
+
+`rbuild` syncs a local project and the environment a supported build needs to a
+remote machine, executes the supplied build command once in an isolated
+workspace, and copies only the tool-defined build artifacts back after success.
 
 ```sh
 rbuild cargo build
 rbuild cargo build --release
 rbuild pnpm build
 rbuild pnpm --filter web run build
+rbuild --local cargo build
 ```
 
 The command's arguments, stdout, and stderr remain its own. Collection patterns
 and default environment forwarding ship with rbuild; projects do not define
-commands or collection lists.
+commands or collection lists. Arbitrary file edits or side effects outside
+tool-defined build outputs are not synced back — each remote workspace is
+discarded after collection.
+
+Because `rbuild` is focused on remote builds rather than arbitrary remote
+execution, commands without a built-in definition (for example `cargo fmt` or
+`git status`) run **locally** by default with a notice on `stderr`. Pass
+`--local` (or set `RBUILD_LOCAL=1`) to run any command locally, bypassing
+`rbuild.toml` completely. Pass `--remote` to explicitly force remote execution
+(overriding `RBUILD_LOCAL` and local fallback; unsupported commands still have
+no automatic artifact collection).
 
 ## Build and install
 
@@ -84,11 +99,11 @@ On a **Linux** machine, `rbuild setup` installs native Linux worker support on
 that machine. It does not install macOS targets, an SDK, or OSXCross. macOS
 cross-compilation setup belongs to the Mac client that needs it.
 
-To execute a remote command literally named `setup` or `worker`, separate it with
-`--`:
+To execute a command literally named `setup` or `worker`, separate it with `--`
+(add `--remote` to run it on the remote host instead of falling back locally):
 
 ```sh
-rbuild -- setup --flag
+rbuild --remote -- setup --flag
 ```
 
 For manual installation, build the client on the Mac and the runner on Linux:
@@ -127,6 +142,26 @@ on the configured remote machine, targeting the local client's platform by defau
 The remote host must have the corresponding cross-compilation toolchain installed.
 With this project's `CARGO_TARGET_DIR`, an Apple Silicon client collects its binary
 at `target/ubuntu-dev/aarch64-apple-darwin/debug/rbuild`.
+
+## Local and remote execution
+
+`rbuild` accepts execution-mode flags before `<program>` (or `--`):
+
+- `--local`: execute `<program> [arguments...]` directly on the local machine.
+  `rbuild.toml` is ignored completely (neither required nor read, and project
+  `[env.set]` values are not applied); the command inherits the local working
+  directory, environment, terminal, and signals directly.
+- `--remote`: execute `<program> [arguments...]` on the remote host even when
+  `RBUILD_LOCAL` is set or the command has no built-in definition (unsupported
+  commands run remotely without automatic artifact collection).
+- `RBUILD_LOCAL`: set to `1`, `true`, `yes`, or `on` to default to local mode
+  (`0`, `false`, `no`, `off`, empty, or unset leaves default behavior in effect).
+  CLI flags (`--local` / `--remote`) always take precedence over `RBUILD_LOCAL`.
+- Without `--local`, `--remote`, or `RBUILD_LOCAL`, commands matching a built-in
+  definition run remotely, while unsupported commands print a notice on `stderr`
+  and run locally.
+
+Flags after `<program>` or `--` are passed straight to the target command.
 
 ## Project setup
 
@@ -257,8 +292,9 @@ cross-compilation fails; the build tool reports its error normally.
 
 `cargo test` and `cargo run` still execute remotely, so a foreign target requires
 a Cargo runner capable of running it. Use an explicit remote-compatible target
-for native remote execution, or `cargo test --no-run` to compile tests only.
-pnpm scripts and unrecognized commands retain their tool's target behavior;
+for native remote execution, `cargo test --no-run` to compile tests only, or
+`--local` to run them on this machine. pnpm scripts and unrecognized commands
+forced onto the remote host with `--remote` retain their tool's target behavior;
 rbuild cannot infer a compilation target for arbitrary scripts.
 
 ## Cache reuse
@@ -270,8 +306,9 @@ artifacts are valid and handles concurrent access. Rbuild does not copy old targ
 directories or maintain idle workspaces.
 
 Cargo and pnpm have bundled support. Cargo `build`, `check`, `test`, and `run`
-(and their short aliases) use the same Cargo cache policy. Other programs run
-with their existing remote cache settings and receive no automatic cache setup.
+(and their short aliases) use the same Cargo cache policy. Other programs forced
+to run remotely with `--remote` keep their existing remote cache settings and
+receive no automatic cache setup.
 The runner keeps its remote `HOME`, `CARGO_HOME`, compiler wrapper settings, and
 other native cache configuration unless your environment settings override them.
 Use absolute remote paths for shared caches so they survive workspace cleanup.
@@ -326,8 +363,9 @@ is serialized so simultaneous downloads cannot interleave; remote builds run
 independently.
 
 Definitions are maintained in [definitions/commands.toml](definitions/commands.toml)
-and compiled into rbuild. Programs without a matching definition still execute
-normally, using the project's environment settings, with no automatic collection.
+and compiled into rbuild. Programs without a matching definition run locally by
+default with a notice on `stderr`; when forced remotely with `--remote`, they
+execute using the project's environment settings with no automatic collection.
 Collection never parses command output or invokes Cargo again.
 
 Cargo `check`, `test`, and `run` share the Cargo environment and path defaults but

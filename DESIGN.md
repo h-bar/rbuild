@@ -22,7 +22,7 @@ rbuild cargo build --release
 # Executes cargo build --release.
 ```
 
-Command definitions ship with rbuild and apply across projects. They select collection rules, declare path-valued options, and supply environment defaults. They never insert flags, change profiles, substitute another command, or schedule an additional command. Any executable available in the configured remote environment can run; a command without a tool-owned definition runs with the project environment settings and no automatic collection or command-specific path translation.
+Command definitions ship with rbuild and apply across projects. They select collection rules, declare path-valued options, and supply environment defaults. They never insert flags, change profiles, substitute another command, or schedule an additional command. By default, commands matching a tool-owned definition run remotely, while commands without a definition print a notice to stderr and execute directly on the local machine (ignoring `rbuild.toml`). Pass `--local` (or set `RBUILD_LOCAL=1`) to run any command directly on the local machine without consulting `rbuild.toml`. Pass `--remote` to force remote execution for any command, overriding both `RBUILD_LOCAL` and local fallback; an unsupported command forced onto the remote host runs with the project environment settings and no automatic collection or command-specific path translation. CLI flags (`--local` / `--remote`) always take precedence over `RBUILD_LOCAL`.
 
 ## Compilation target
 
@@ -47,13 +47,13 @@ The remote host owns its toolchains, SDKs, linkers, and target dependencies.
 Missing cross-compilation support fails through the native command without
 retrying for a different platform. `test` and `run` execute remotely and therefore
 need a suitable Cargo runner for foreign targets, or an explicit remote-compatible
-target. pnpm scripts and unknown commands receive no inferred target.
+target. pnpm scripts and unknown commands (when run remotely with `--remote`) receive no inferred target.
 
 ## Setup
 
 Setup is an explicit bootstrap operation, separate from normal command execution.
-Run `rbuild setup` on the client (use `rbuild -- setup ...` to execute a remote
-command literally named `setup`). On macOS it reads the configured Linux host
+Run `rbuild setup` on the client (use `rbuild -- setup ...` to execute a
+command literally named `setup`, or `rbuild --remote -- setup ...` to run it remotely). On macOS it reads the configured Linux host
 from `rbuild.toml` (or `--host`), packages the selected Apple SDK (installed
 locally or extracted from a downloaded Command Line Tools `.dmg`/`.pkg`), and
 provisions a native Linux worker plus the cross-toolchain for that Mac's
@@ -108,7 +108,7 @@ application build caches remain the responsibility of the invoked build tool.
 Never schedule an automatic install before a pnpm command. A user-supplied script
 or native pnpm setting may itself install dependencies.
 
-Preserve explicit native cache settings and let each build system manage cache keys, invalidation, and concurrency. Rbuild does not copy previous outputs into new workspaces, share final target directories, or implement a generic artifact cache. An unrecognized command gets no automatic cache defaults. A newly supported tool without a safe native sharing mechanism retains its normal cache behavior.
+Preserve explicit native cache settings and let each build system manage cache keys, invalidation, and concurrency. Rbuild does not copy previous outputs into new workspaces, share final target directories, or implement a generic artifact cache. An unrecognized command forced remotely with `--remote` gets no automatic cache defaults. A newly supported tool without a safe native sharing mechanism retains its normal cache behavior.
 
 Cargo retains the remote `CARGO_HOME` registry/Git dependency cache and configured compiler wrappers. Default `CARGO_BUILD_BUILD_DIR` to the resolved persistent cache directory's `cargo-build` child only when neither the effective native environment nor Cargo configuration selects a build directory. On versions supporting this setting, Cargo manages fingerprinting, reuse, and locking of those intermediate artifacts. Older versions ignore the setting and use the private target directory. Final target directories stay private on every version. Explicit native cache settings, including a relative build directory to opt out, take precedence. Configured compiler caches such as sccache remain available. Reuse and cache contention follow the native facility's rules. Shared cache directories should use absolute paths outside invocation workspaces. No cache tool is installed automatically, and command arguments/compiler flags are not changed to manufacture cache hits.
 
@@ -229,4 +229,5 @@ A long-running command remains in the foreground until it exits or the user inte
 | Native cache reuse | Two fresh Cargo invocations use configured native caches; the second builds offline with the dependency origin unavailable and reuses compiled dependency intermediates from a separate build directory. Changed source produces updated outputs. Changed compiler flags rebuild the affected dependency and change the executable's behavior; repeating those flags reuses the compiled dependency again. Compiler wrappers remain in use. |
 | pnpm support | The supplied pnpm command runs once, with no automatic install. Workspace filters, recursive scripts, path options, and script argument boundaries retain native behavior. Collect conventional and package-declared outputs, manifests, lockfiles, and tarballs. |
 | pnpm cache reuse | A fixture registry serves a dependency whose install hook compiles a C executable. A fresh offline invocation with the registry stopped reuses that executable. Changed application source changes the collected result; a changed dependency version recompiles; an explicit side-effects cache opt-out recompiles. Each invocation has a distinct workspace and private dependency links. |
+| Local execution and fallback | `--local` and `RBUILD_LOCAL=1` run commands directly in the local working directory while ignoring `rbuild.toml`. CLI flags (`--local` / `--remote`) override `RBUILD_LOCAL`. Unsupported commands run locally by default with a notice on `stderr`, and run remotely when `--remote` is passed. |
 | Simple failure | A command failure skips collection. Missing configured files and transfer failures report errors without retrying or performing remote cleanup. |

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::FromRawFd;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::thread;
@@ -18,7 +20,29 @@ use crate::protocol::{
 };
 use crate::sync;
 
-pub fn run(argv: Vec<String>) -> Result<i32> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionMode {
+    Auto,
+    Local,
+    Remote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedExecution {
+    Local { notify_unsupported: bool },
+    Remote,
+}
+
+pub fn run(argv: Vec<String>, mode: ExecutionMode) -> Result<i32> {
+    ensure!(!argv.is_empty(), "no command supplied");
+    let rbuild_local = env::var_os("RBUILD_LOCAL");
+    match resolve_execution(mode, rbuild_local.as_deref(), &argv)? {
+        ResolvedExecution::Local { notify_unsupported } => {
+            return run_local(&argv, notify_unsupported);
+        }
+        ResolvedExecution::Remote => {}
+    }
+
     let cwd = env::current_dir().context("read current directory")?;
     let mut project = Project::discover(&cwd)?;
     let environment: BTreeMap<String, String> = env::vars_os()
@@ -65,6 +89,64 @@ pub fn run(argv: Vec<String>) -> Result<i32> {
     }
     worker.close()?;
     Ok(exit_code)
+}
+
+fn resolve_execution(
+    mode: ExecutionMode,
+    rbuild_local: Option<&OsStr>,
+    argv: &[String],
+) -> Result<ResolvedExecution> {
+    match mode {
+        ExecutionMode::Local => Ok(ResolvedExecution::Local {
+            notify_unsupported: false,
+        }),
+        ExecutionMode::Remote => Ok(ResolvedExecution::Remote),
+        ExecutionMode::Auto => {
+            if parse_local_env(rbuild_local)? {
+                return Ok(ResolvedExecution::Local {
+                    notify_unsupported: false,
+                });
+            }
+            if crate::definitions::find(argv).is_some() {
+                Ok(ResolvedExecution::Remote)
+            } else {
+                Ok(ResolvedExecution::Local {
+                    notify_unsupported: true,
+                })
+            }
+        }
+    }
+}
+
+fn parse_local_env(value: Option<&OsStr>) -> Result<bool> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    let text = value
+        .to_str()
+        .context("invalid RBUILD_LOCAL value (must be valid UTF-8)")?;
+    match text.to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        _ => {
+            bail!("invalid RBUILD_LOCAL value {text:?} (expected 1/true/yes/on or 0/false/no/off)")
+        }
+    }
+}
+
+fn run_local(argv: &[String], notify_unsupported: bool) -> Result<i32> {
+    let (program, args) = argv.split_first().context("no command supplied")?;
+    if notify_unsupported {
+        let label = crate::definitions::command_label(argv);
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(
+            stderr,
+            "rbuild: unsupported command {label:?}; running locally (pass --remote to run remotely)"
+        );
+        let _ = stderr.flush();
+    }
+    let error = Command::new(program).args(args).exec();
+    Err(error).with_context(|| format!("execute local command {program:?}"))
 }
 
 struct WorkerConnection {
@@ -459,5 +541,75 @@ mod tests {
         );
         assert_eq!(output.stdout, b"worker\n");
         assert!(!temp.path().join("injected").exists());
+    }
+
+    #[test]
+    fn resolves_execution_mode_with_cli_precedence_over_env_and_fallback() {
+        let supported = ["cargo", "build"].map(str::to_owned);
+        let unsupported = ["cargo", "fmt"].map(str::to_owned);
+
+        assert_eq!(
+            resolve_execution(ExecutionMode::Local, Some(OsStr::new("0")), &supported).unwrap(),
+            ResolvedExecution::Local {
+                notify_unsupported: false
+            }
+        );
+        assert_eq!(
+            resolve_execution(ExecutionMode::Remote, Some(OsStr::new("1")), &supported).unwrap(),
+            ResolvedExecution::Remote
+        );
+        assert_eq!(
+            resolve_execution(
+                ExecutionMode::Remote,
+                Some(OsStr::new("invalid")),
+                &unsupported
+            )
+            .unwrap(),
+            ResolvedExecution::Remote
+        );
+
+        for truthy in ["1", "true", "TRUE", "yes", "on"] {
+            assert_eq!(
+                resolve_execution(ExecutionMode::Auto, Some(OsStr::new(truthy)), &supported)
+                    .unwrap(),
+                ResolvedExecution::Local {
+                    notify_unsupported: false
+                },
+                "expected RBUILD_LOCAL={truthy} to select local mode"
+            );
+            assert_eq!(
+                resolve_execution(ExecutionMode::Auto, Some(OsStr::new(truthy)), &unsupported)
+                    .unwrap(),
+                ResolvedExecution::Local {
+                    notify_unsupported: false
+                },
+                "expected RBUILD_LOCAL={truthy} to suppress fallback notice"
+            );
+        }
+
+        for falsy in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+        ] {
+            let value = falsy.map(OsStr::new);
+            assert_eq!(
+                resolve_execution(ExecutionMode::Auto, value, &supported).unwrap(),
+                ResolvedExecution::Remote
+            );
+            assert_eq!(
+                resolve_execution(ExecutionMode::Auto, value, &unsupported).unwrap(),
+                ResolvedExecution::Local {
+                    notify_unsupported: true
+                }
+            );
+        }
+
+        assert!(
+            resolve_execution(ExecutionMode::Auto, Some(OsStr::new("maybe")), &supported).is_err()
+        );
     }
 }
