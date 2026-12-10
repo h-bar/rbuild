@@ -40,14 +40,18 @@ pub(crate) fn effective_ignore(
     }
 }
 
-pub(crate) fn is_path_excluded(root: &Path, target: &Path) -> Result<bool> {
+pub(crate) fn is_path_excluded(
+    root: &Path,
+    target: &Path,
+    user_default_ignore: Option<&[String]>,
+) -> Result<bool> {
     let Ok(relative) = target.strip_prefix(root) else {
         return Ok(false);
     };
     if relative.as_os_str().is_empty() {
         return Ok(false);
     }
-    let Some(contents) = read_ignore(root)? else {
+    let Some(contents) = effective_ignore(root, user_default_ignore)? else {
         return Ok(false);
     };
     let matcher = build_matcher(root, &contents)?;

@@ -2,11 +2,12 @@
 //! rules only translate known project paths and collect declared package outputs.
 mod collect;
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 
-use crate::paths::map_value;
+use crate::paths::map_value_from;
 
 pub(crate) use collect::{collect, validate};
 
@@ -301,21 +302,65 @@ fn is_build_script(name: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty())
 }
 
+pub(crate) fn invocation_target_dir(cwd: &Path, argv: &[String]) -> Result<Option<PathBuf>> {
+    let Some(executable) = argv
+        .first()
+        .and_then(|arg| Path::new(arg).file_name())
+        .and_then(|name| name.to_str())
+    else {
+        return Ok(None);
+    };
+    if executable != "pnpm" || !is_supported(argv) {
+        return Ok(None);
+    }
+    let parsed = Arguments::parse(argv);
+    let has_dir = parsed
+        .options
+        .iter()
+        .any(|option| matches!(option.name.as_str(), "--dir" | "-C"));
+    if !has_dir {
+        return Ok(None);
+    }
+    let candidate = parsed.directory(argv, cwd);
+    let resolved = fs::canonicalize(&candidate)
+        .with_context(|| format!("resolve pnpm directory {}", candidate.display()))?;
+    ensure!(
+        resolved.is_dir(),
+        "pnpm directory is not a directory: {}",
+        resolved.display()
+    );
+    Ok(Some(resolved))
+}
+
 pub(crate) fn map_args(
     argv: &mut [String],
     options: &[String],
     local: &Path,
     remote: &Path,
+    relative_base: Option<&Path>,
 ) -> Result<()> {
     let parsed = Arguments::parse(argv);
+    let effective_base = relative_base.map(|base| parsed.directory(argv, base));
     for option in parsed.options {
         let filter = matches!(option.name.as_str(), "--filter" | "--filter-prod" | "-F");
         if options.contains(&option.name) || filter {
             let value = &argv[option.index];
             let mapped = if filter {
-                map_filter(&value[option.offset..], local, remote)?
+                map_filter(
+                    &value[option.offset..],
+                    effective_base.as_deref(),
+                    local,
+                    remote,
+                )?
             } else {
-                map_value(&value[option.offset..], local, remote)?
+                // Native pnpm resolves `--dir`, `-C`, and `--env-file` relative to the
+                // invocation working directory rather than the `--dir`/`-C` directory.
+                let base = if matches!(option.name.as_str(), "--dir" | "-C" | "--env-file") {
+                    relative_base
+                } else {
+                    effective_base.as_deref()
+                };
+                map_value_from(&value[option.offset..], base, local, remote)?
             };
             argv[option.index] = format!("{}{}", &value[..option.offset], mapped);
         }
@@ -324,22 +369,31 @@ pub(crate) fn map_args(
         parsed.command.as_str(),
         "deploy" | "add" | "link" | "ln" | "pack" | "patch-commit"
     ) {
+        let operand_is_path = matches!(parsed.command.as_str(), "deploy" | "pack");
         for index in parsed.operands {
             let value = &argv[index];
             let prefix = ["file:", "link:"]
                 .into_iter()
                 .find(|prefix| value.starts_with(prefix))
                 .unwrap_or("");
-            argv[index] = format!(
-                "{prefix}{}",
-                map_value(&value[prefix.len()..], local, remote)?
-            );
+            let tail = &value[prefix.len()..];
+            let base = if operand_is_path || !prefix.is_empty() || is_relative_path(tail) {
+                effective_base.as_deref()
+            } else {
+                None
+            };
+            argv[index] = format!("{prefix}{}", map_value_from(tail, base, local, remote)?);
         }
     }
     Ok(())
 }
 
-fn map_filter(value: &str, local: &Path, remote: &Path) -> Result<String> {
+fn map_filter(
+    value: &str,
+    effective_base: Option<&Path>,
+    local: &Path,
+    remote: &Path,
+) -> Result<String> {
     if let Some(start) = value.find('{')
         && let Some(end) = value[start + 1..].find('}')
     {
@@ -347,18 +401,23 @@ fn map_filter(value: &str, local: &Path, remote: &Path) -> Result<String> {
         return Ok(format!(
             "{}{}{}",
             &value[..=start],
-            map_value(&value[start + 1..end], local, remote)?,
+            map_value_from(&value[start + 1..end], effective_base, local, remote)?,
             &value[end..]
         ));
     }
     let suffix = value.strip_prefix('!').unwrap_or(value);
     let suffix = suffix.strip_prefix("...").unwrap_or(suffix);
     let suffix = suffix.strip_prefix('^').unwrap_or(suffix);
+    let base = is_relative_path(suffix).then_some(effective_base).flatten();
     Ok(format!(
         "{}{}",
         &value[..value.len() - suffix.len()],
-        map_value(suffix, local, remote)?
+        map_value_from(suffix, base, local, remote)?
     ))
+}
+
+fn is_relative_path(value: &str) -> bool {
+    matches!(value, "." | "..") || value.starts_with("./") || value.starts_with("../")
 }
 
 #[cfg(test)]
@@ -389,7 +448,14 @@ mod tests {
                 argv.extend(prefix);
                 let tail_start = argv.len();
                 argv.extend(tail.clone());
-                map_args(&mut argv, &paths, Path::new("/local"), Path::new("/remote")).unwrap();
+                map_args(
+                    &mut argv,
+                    &paths,
+                    Path::new("/local"),
+                    Path::new("/remote"),
+                    None,
+                )
+                .unwrap();
                 assert_eq!(&argv[tail_start..], tail);
                 assert!(argv.iter().any(|arg| arg.contains("/remote/app")));
             }
@@ -402,7 +468,14 @@ mod tests {
             "--dir",
             "/local/keep",
         ]);
-        map_args(&mut argv, &paths, Path::new("/local"), Path::new("/remote")).unwrap();
+        map_args(
+            &mut argv,
+            &paths,
+            Path::new("/local"),
+            Path::new("/remote"),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             argv,
             strings(&[
@@ -431,7 +504,14 @@ mod tests {
             "file:/local/vendor/pkg.tgz",
             "named-dependency",
         ]);
-        map_args(&mut argv, &[], Path::new("/local"), Path::new("/remote")).unwrap();
+        map_args(
+            &mut argv,
+            &[],
+            Path::new("/local"),
+            Path::new("/remote"),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             argv,
             strings(&[
@@ -460,5 +540,69 @@ mod tests {
         );
         assert!(OutputPattern::new("../escape").is_err());
         assert!(OutputPattern::new("lib/!(*.test.js)").is_err());
+    }
+
+    #[test]
+    fn maps_relative_pnpm_dir_env_file_filters_and_operands_when_cwd_is_outside_root() {
+        let paths = strings(&[
+            "--dir",
+            "-C",
+            "--env-file",
+            "--pack-destination",
+            "--out",
+            "--lockfile-dir",
+        ]);
+        let mut argv = strings(&[
+            "pnpm",
+            "--dir",
+            "target/web",
+            "--env-file",
+            "target/web/.env",
+            "--filter",
+            "{./packages/a}",
+            "--filter",
+            "../outside",
+            "--filter",
+            "build",
+            "pack",
+            "--pack-destination",
+            "archives",
+            ".",
+        ]);
+        map_args(
+            &mut argv,
+            &paths,
+            Path::new("/parent/target/web"),
+            Path::new("/remote"),
+            Some(Path::new("/parent")),
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            strings(&[
+                "pnpm",
+                "--dir",
+                "/remote",
+                "--env-file",
+                "/remote/.env",
+                "--filter",
+                "{/remote/packages/a}",
+                "--filter",
+                "/parent/target/web/../outside",
+                "--filter",
+                "build",
+                "pack",
+                "--pack-destination",
+                "/remote/archives",
+                "/remote",
+            ])
+        );
+        assert!(
+            invocation_target_dir(
+                Path::new("/nonexistent-base"),
+                &strings(&["pnpm", "--dir", "missing", "build"])
+            )
+            .is_err()
+        );
     }
 }

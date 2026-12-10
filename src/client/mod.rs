@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::config::{DiscoverOptions, Project, UserConfig, prepare_invocation};
 use crate::protocol::{CargoMessageFormat, TerminalSize, WorkerRequest, WorkerResponse};
-use crate::tools::{cargo, definitions};
+use crate::tools::{cargo, definitions, pnpm};
 
 use local::{run_local, run_local_cargo_artifact};
 use session::{WorkerConnection, prepare_worker, run_command, terminal_size, terminal_state};
@@ -72,7 +72,21 @@ pub fn run(argv: Vec<String>, options: ClientOptions) -> Result<i32> {
         host: options.host.or_else(|| non_empty_env_string("RBUILD_HOST")),
         root: options.root.or_else(|| non_empty_env_path("RBUILD_ROOT")),
     };
-    let mut project = Project::resolve(&cwd, &discover_options, &user_config)?;
+    let cargo_run = cargo::parse_cargo_run(&argv).filter(|run| !run.no_exec);
+    let remote_argv = cargo_run
+        .as_ref()
+        .map(|run| run.build_argv.clone())
+        .unwrap_or_else(|| argv.clone());
+    let command_target_dir = match cargo::invocation_target_dir(&cwd, &remote_argv)? {
+        Some(dir) => Some(dir),
+        None => pnpm::invocation_target_dir(&cwd, &remote_argv)?,
+    };
+    let mut project = Project::resolve_with_target(
+        &cwd,
+        command_target_dir.as_deref(),
+        &discover_options,
+        &user_config,
+    )?;
     if check_self_host
         && is_local_host(
             &project.config.remote.host,
@@ -92,11 +106,6 @@ pub fn run(argv: Vec<String>, options: ClientOptions) -> Result<i32> {
     let ignore = sync::effective_ignore(&project.root, user_config.sync.default_ignore.as_deref())?;
     let local_excludes = sync::excluded_paths(&project.root, ignore.as_deref())?;
 
-    let cargo_run = cargo::parse_cargo_run(&argv).filter(|run| !run.no_exec);
-    let remote_argv = cargo_run
-        .as_ref()
-        .map(|run| run.build_argv.clone())
-        .unwrap_or_else(|| argv.clone());
     if definitions::is_cargo_build_or_run(&argv) && !cargo::is_no_op_invocation(&remote_argv) {
         let include_tests = remote_argv
             .iter()

@@ -36,32 +36,51 @@ pub(crate) fn join_path(root: &Path, suffix: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn map_value(value: &str, local_root: &Path, remote_root: &Path) -> Result<String> {
-    let path = Path::new(value);
-    if !path.is_absolute() {
-        return Ok(value.to_owned());
+pub(crate) fn map_value_from(
+    value: &str,
+    relative_base: Option<&Path>,
+    local_root: &Path,
+    remote_root: &Path,
+) -> Result<String> {
+    if value.is_empty() {
+        return Ok(String::new());
     }
-    // An absolute value can start with an alias for the project root, such as /var on macOS.
-    let prefix = if path.starts_with(local_root) {
-        Some(local_root)
+    let candidate = Path::new(value);
+    let owned;
+    let path = if candidate.is_absolute() {
+        candidate
+    } else if let Some(base) = relative_base {
+        owned = base.join(candidate);
+        owned.as_path()
     } else {
-        path.ancestors()
-            .find(|ancestor| std::fs::canonicalize(ancestor).is_ok_and(|root| root == local_root))
-    };
-    let Some(prefix) = prefix else {
         return Ok(value.to_owned());
     };
-    let suffix = path.strip_prefix(prefix)?;
-    let mut depth = 0;
-    for component in suffix.components() {
-        match component {
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir if depth == 0 => return Ok(value.to_owned()),
-            Component::ParentDir => depth -= 1,
-            _ => {}
+    // An absolute value can start with an alias for the project root, such as /var on macOS.
+    // Checking ancestors from longest to shortest catches paths like `.../root/../root/file`
+    // and preserves internal symlinks when the remaining suffix contains no `..`.
+    if let Some(prefix) = path.ancestors().find(|ancestor| {
+        *ancestor == local_root
+            || std::fs::canonicalize(ancestor).is_ok_and(|root| root == local_root)
+    }) {
+        let suffix = path.strip_prefix(prefix)?;
+        if !suffix
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return path_string(&join_path(remote_root, suffix));
         }
     }
-    path_string(&join_path(remote_root, suffix))
+    // Fall back to step-by-step symlink + `..` resolution (supporting nonexistent leaf paths)
+    // so valid paths that step out and re-enter `local_root` map cleanly without allowing
+    // symlinks pointing outside `local_root` to be canceled lexically back in.
+    if let Ok(resolved) = resolve_output(path) {
+        let canonical_root =
+            std::fs::canonicalize(local_root).unwrap_or_else(|_| local_root.to_path_buf());
+        if let Ok(suffix) = resolved.strip_prefix(&canonical_root) {
+            return path_string(&join_path(remote_root, suffix));
+        }
+    }
+    path_string(path)
 }
 
 pub(crate) fn require_within(path: &Path, root: &Path) -> Result<()> {
@@ -137,6 +156,10 @@ mod tests {
 
     use super::*;
 
+    fn map_value(value: &str, local_root: &Path, remote_root: &Path) -> Result<String> {
+        map_value_from(value, None, local_root, remote_root)
+    }
+
     #[test]
     fn path_mapping_supports_project_aliases_and_missing_outputs() {
         let temp = tempfile::tempdir().unwrap();
@@ -160,6 +183,58 @@ mod tests {
         assert_eq!(
             map_value("not yet/created", &local_root, remote_root).unwrap(),
             "not yet/created"
+        );
+        // Relative paths resolved from a parent base outside `local_root` map into `remote_root`.
+        assert_eq!(
+            map_value_from(
+                "local/crates/api/Cargo.toml",
+                Some(temp.path()),
+                &local_root,
+                remote_root
+            )
+            .unwrap(),
+            "/srv/remote project/crates/api/Cargo.toml"
+        );
+        assert_eq!(
+            map_value_from(
+                "aliased project/not yet/created",
+                Some(temp.path()),
+                &local_root,
+                remote_root
+            )
+            .unwrap(),
+            "/srv/remote project/not yet/created"
+        );
+        // Relative paths outside `local_root` remain absolute local paths instead of silently
+        // becoming relative to `remote_root`.
+        assert_eq!(
+            map_value_from("other/target", Some(temp.path()), &local_root, remote_root).unwrap(),
+            path_string(&temp.path().join("other/target")).unwrap()
+        );
+        // Valid `..` stepping out of and back into `local_root` maps into `remote_root`.
+        assert_eq!(
+            map_value_from(
+                "local/../local/Cargo.toml",
+                Some(temp.path()),
+                &local_root,
+                remote_root
+            )
+            .unwrap(),
+            "/srv/remote project/Cargo.toml"
+        );
+        let bounce_abs = path_string(&local_root.join("../local/not yet/out")).unwrap();
+        assert_eq!(
+            map_value(&bounce_abs, &local_root, remote_root).unwrap(),
+            "/srv/remote project/not yet/out"
+        );
+        // Symlink inside `local_root` pointing outside cannot be canceled lexically back in via `..`.
+        let external_dir = temp.path().join("outside-dir");
+        std::fs::create_dir(&external_dir).unwrap();
+        symlink(&external_dir, local_root.join("escape-link")).unwrap();
+        let escaped_bounce = path_string(&local_root.join("escape-link/../elsewhere")).unwrap();
+        assert_eq!(
+            map_value(&escaped_bounce, &local_root, remote_root).unwrap(),
+            escaped_bounce
         );
     }
 

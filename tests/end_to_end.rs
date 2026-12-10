@@ -2290,3 +2290,234 @@ fn ci_and_self_host_auto_run_locally_unless_remote_is_forced() {
     success(&self_forced);
     assert!(ssh_log.exists(), "--remote must override self-host check");
 }
+
+#[test]
+fn cargo_manifest_path_builds_nested_ignored_and_external_checkouts_from_parent_cwd() {
+    let fixture = Fixture::new();
+    // Parent project ignores `target/` and has NO user config at `~/.config/rbuild/config.toml`.
+    fs::write(fixture.local.join(".rbuildignore"), ".git\ntarget/\n").unwrap();
+
+    // 1. Nested checkout inside `target/daemon-src/cospace` (no `rbuild.toml`, no `.rbuildignore`).
+    let nested = fixture.local.join("target/daemon-src/cospace");
+    fs::create_dir_all(nested.join(".git")).unwrap();
+    fs::write(nested.join(".git/config"), "[core]\n").unwrap();
+    fs::write(
+        nested.join("Cargo.toml"),
+        "[package]\nname = 'cospace'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(nested.join("source.txt"), "cospace source").unwrap();
+
+    // Relative `--manifest-path target/daemon-src/cospace/Cargo.toml` from parent cwd.
+    let rel_build = fixture.run(&[
+        "cargo",
+        "build",
+        "--release",
+        "--manifest-path",
+        "target/daemon-src/cospace/Cargo.toml",
+    ]);
+    success(&rel_build);
+    assert!(nested.join("target/release/api").is_file());
+    assert!(nested.join("Cargo.lock").is_file());
+    assert!(!fixture.target("release/api").exists());
+    let call = fixture.invocations().pop().unwrap();
+    assert_eq!(call["source"], "cospace source");
+    assert_eq!(
+        call["argv"],
+        serde_json::json!([
+            "build",
+            "--release",
+            "--manifest-path",
+            Path::new(call["cwd"].as_str().unwrap())
+                .join("Cargo.toml")
+                .to_str()
+                .unwrap()
+        ])
+    );
+
+    // 2. Absolute `--manifest-path "$nested/Cargo.toml"` from parent cwd.
+    let abs_manifest = nested.join("Cargo.toml");
+    let abs_build = fixture.run(&[
+        "cargo",
+        "build",
+        "--manifest-path",
+        abs_manifest.to_str().unwrap(),
+    ]);
+    success(&abs_build);
+    assert!(nested.join("target/debug/api").is_file());
+
+    // 3. Explicit `--root target/daemon-src/cospace` from parent cwd alongside `--manifest-path`.
+    fs::remove_file(nested.join("target/release/api")).unwrap();
+    let rooted = fixture.run(&[
+        "--root",
+        "target/daemon-src/cospace",
+        "cargo",
+        "build",
+        "--release",
+        "--manifest-path",
+        "target/daemon-src/cospace/Cargo.toml",
+    ]);
+    success(&rooted);
+    assert!(nested.join("target/release/api").is_file());
+
+    // 4. Relative `--manifest-path ../external-crate/Cargo.toml` pointing outside `fixture.local`.
+    let external = fixture._temp.path().join("external-crate");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(
+        external.join("Cargo.toml"),
+        "[package]\nname = 'external'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(external.join("source.txt"), "external source").unwrap();
+    let ext_build = fixture.run(&[
+        "cargo",
+        "build",
+        "--manifest-path",
+        "../external-crate/Cargo.toml",
+    ]);
+    success(&ext_build);
+    assert!(external.join("target/debug/api").is_file());
+    assert!(external.join("Cargo.lock").is_file());
+    assert_eq!(
+        fixture.invocations().last().unwrap()["source"],
+        "external source"
+    );
+
+    // 5. Relative `--target-dir` pointing outside `$src_dir` is rejected loudly instead of
+    // silently writing inside `$src_dir`.
+    let invocations_before = fixture.invocations().len();
+    let outside_target = fixture.run(&[
+        "cargo",
+        "build",
+        "--manifest-path",
+        "target/daemon-src/cospace/Cargo.toml",
+        "--target-dir",
+        "target/outside-dir",
+    ]);
+    assert!(!outside_target.status.success());
+    assert!(
+        String::from_utf8_lossy(&outside_target.stderr)
+            .contains("inside this invocation's workspace")
+    );
+    assert_eq!(fixture.invocations().len(), invocations_before);
+    assert!(!nested.join("target/outside-dir").exists());
+
+    // 6. Paths with `..` stepping out of and back into `$src_dir` (`--manifest-path=` and `-m`)
+    // still map cleanly into the remote workspace.
+    fs::remove_file(nested.join("target/debug/api")).unwrap();
+    let bounce_build = fixture.run(&[
+        "cargo",
+        "build",
+        "--manifest-path=target/daemon-src/cospace/../cospace/Cargo.toml",
+    ]);
+    success(&bounce_build);
+    assert!(nested.join("target/debug/api").is_file());
+
+    // 7. Nonexistent `--manifest-path` (including `/nonexistent.toml`) and `--root` without a
+    // target inside it fail fast locally with zero SSH/rsync invocations.
+    let ssh_log = fixture._temp.path().join("manifest-fail-ssh.log");
+    for bad_args in [
+        &[
+            "cargo",
+            "build",
+            "--manifest-path",
+            "/nonexistent-rbuild-manifest.toml",
+        ][..],
+        &[
+            "cargo",
+            "build",
+            "--manifest-path",
+            "target/missing/Cargo.toml",
+        ][..],
+        &["--root", "target/daemon-src/cospace", "cargo", "build"][..],
+    ] {
+        let failed = fixture
+            .command(bad_args)
+            .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+            .output()
+            .unwrap();
+        assert!(
+            !failed.status.success(),
+            "expected failure for {bad_args:?}"
+        );
+        assert!(
+            !ssh_log.exists(),
+            "must fail locally without invoking SSH for {bad_args:?}"
+        );
+    }
+
+    // 8. `CI=true` with `--manifest-path` auto-runs locally without SSH.
+    let ci_manifest = fixture
+        .command(&[
+            "cargo",
+            "build",
+            "--manifest-path",
+            "target/daemon-src/cospace/Cargo.toml",
+        ])
+        .env("CI", "true")
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&ci_manifest);
+    assert!(!ssh_log.exists(), "CI auto-local must not invoke SSH");
+
+    // 9. Real `cargo run --manifest-path "$src_dir/Cargo.toml"` compiles remotely, collects back
+    // into `$src_dir/target/debug`, and executes locally in caller `cwd` with `CARGO_MANIFEST_DIR`
+    // pointing to `$src_dir` and app args (even `--manifest-path`) forwarded verbatim.
+    let cargo = std::env::var_os("CARGO").expect("Cargo supplies its executable to tests");
+    let rustup_home = std::env::var_os("RUSTUP_HOME").unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+            .join(".rustup")
+            .into_os_string()
+    });
+    fs::remove_file(fixture.bin.join("cargo")).unwrap();
+    symlink(cargo, fixture.bin.join("cargo")).unwrap();
+    let run_crate = fixture.local.join("target/daemon-src/runner");
+    fs::create_dir_all(run_crate.join("src")).unwrap();
+    fs::write(
+        run_crate.join("Cargo.toml"),
+        "[package]\nname = 'runner'\nversion = '0.1.0'\nedition = '2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        run_crate.join("src/main.rs"),
+        r#"fn main() {
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!("CWD={}", cwd.display());
+    println!("MANIFEST={manifest_dir}");
+    println!("ARGS={}", args.join("|"));
+}
+"#,
+    )
+    .unwrap();
+    let run_out = fixture
+        .command(&[
+            "cargo",
+            "run",
+            "--manifest-path",
+            "target/daemon-src/runner/Cargo.toml",
+            "--",
+            "--manifest-path",
+            "/app-literal",
+        ])
+        .env("RUSTUP_HOME", &rustup_home)
+        .output()
+        .unwrap();
+    success(&run_out);
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        stdout.contains(&format!("CWD={}", fixture.local.display())),
+        "expected local cwd in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("MANIFEST={}", run_crate.display())),
+        "expected nested manifest_dir in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("ARGS=--manifest-path|/app-literal"),
+        "expected verbatim app args in stdout:\n{stdout}"
+    );
+    assert!(run_crate.join("target/debug/runner").is_file());
+}

@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use glob::{MatchOptions, Pattern};
 use serde::Deserialize;
 
-use super::definitions::CargoDefinition;
+use super::definitions::{self, CargoDefinition};
 use crate::paths::{canonicalize, path_string, require_within, resolve_output};
 use crate::protocol::RunRequest;
 
@@ -33,6 +33,63 @@ pub(crate) fn is_no_op_invocation(argv: &[String]) -> bool {
                 "--help" | "-h" | "--version" | "-V" | "--unit-graph"
             )
         })
+}
+
+fn is_help_or_version_invocation(argv: &[String]) -> bool {
+    argv.iter()
+        .skip(1)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"))
+}
+
+/// Resolve the local directory targeted by an explicit `--manifest-path` / `-m` or `-C`
+/// option in a Cargo build/run invocation. Fails fast if an explicit path does not exist.
+pub(crate) fn invocation_target_dir(cwd: &Path, argv: &[String]) -> Result<Option<PathBuf>> {
+    if !definitions::is_cargo_build_or_run(argv) || is_help_or_version_invocation(argv) {
+        return Ok(None);
+    }
+    let options = CargoOptions::parse(argv, &[]);
+    let base = match options.chdir {
+        Some(dir) => {
+            let candidate = cwd.join(dir);
+            let resolved = fs::canonicalize(&candidate)
+                .with_context(|| format!("resolve Cargo -C directory {}", candidate.display()))?;
+            ensure!(
+                resolved.is_dir(),
+                "Cargo -C path is not a directory: {}",
+                resolved.display()
+            );
+            resolved
+        }
+        None => cwd.to_path_buf(),
+    };
+    if let Some(manifest) = options.manifest_path {
+        let candidate = base.join(manifest);
+        let resolved = fs::canonicalize(&candidate)
+            .with_context(|| format!("resolve Cargo manifest path {}", candidate.display()))?;
+        ensure!(
+            resolved.is_file(),
+            "Cargo manifest path is not a file: {}",
+            resolved.display()
+        );
+        let dir = resolved
+            .parent()
+            .context("Cargo manifest has no parent directory")?;
+        return Ok(Some(dir.to_path_buf()));
+    }
+    if options.chdir.is_some() {
+        return Ok(Some(base));
+    }
+    Ok(None)
+}
+
+/// Return Cargo's effective local working directory after applying `-C`, if present.
+pub(crate) fn effective_local_cwd(cwd: &Path, argv: &[String]) -> PathBuf {
+    let options = CargoOptions::parse(argv, &[]);
+    match options.chdir {
+        Some(dir) => cwd.join(dir),
+        None => cwd.to_path_buf(),
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
