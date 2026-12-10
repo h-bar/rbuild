@@ -53,6 +53,7 @@ mod tests {
             argv: args.iter().map(ToString::to_string).collect(),
             env: BTreeMap::new(),
             terminal: TerminalState::default(),
+            cargo_run: None,
         }
     }
 
@@ -60,7 +61,7 @@ mod tests {
     fn supported_cargo_commands_and_aliases_share_one_native_cache() {
         let temp = tempfile::tempdir().unwrap();
         write(temp.path(), "Cargo.toml", "[package]\nname='api'");
-        for command in ["build", "b", "check", "c", "test", "t", "run", "r"] {
+        for command in ["build", "b", "run", "r"] {
             let mut request = request(temp.path(), temp.path(), &["cargo", command]);
             request.cache_root = Some("/shared".into());
             assert_eq!(
@@ -73,7 +74,13 @@ mod tests {
 
     #[test]
     fn unrecognized_tools_receive_no_cache_defaults_or_layout_assumptions() {
-        for args in [&["custom-builder", "build"][..], &["cargo", "doc"][..]] {
+        for args in [
+            &["custom-builder", "build"][..],
+            &["cargo", "check"][..],
+            &["cargo", "test"][..],
+            &["cargo", "doc"][..],
+            &["pnpm", "install"][..],
+        ] {
             let mut request = request(Path::new("/absent"), Path::new("/absent"), args);
             request.cache_root = Some("/shared".into());
             request.client_target = Some("aarch64-apple-darwin".into());
@@ -142,7 +149,7 @@ mod tests {
             ".cargo/config.toml",
             "[build]\ntarget-dir='new/output'",
         );
-        let request = request(&root, &root, &["cargo", "check"]);
+        let request = request(&root, &root, &["cargo", "build"]);
         assert!(prepare_with_environment(&request, |_| None).is_ok());
         assert!(
             !root.join("new").exists(),
@@ -167,7 +174,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         write(temp.path(), "Cargo.toml", "[package]\nname='api'");
         for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-musl"] {
-            for command in ["build", "b", "check", "c", "test", "t", "run", "r"] {
+            for command in ["build", "b", "run", "r"] {
                 let mut request = request(temp.path(), temp.path(), &["cargo", command]);
                 request.client_target = Some(target.into());
                 request

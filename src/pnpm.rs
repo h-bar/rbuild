@@ -26,6 +26,7 @@ struct OptionValue {
 #[derive(Default)]
 struct Arguments {
     command: String,
+    script: Option<String>,
     options: Vec<OptionValue>,
     operands: Vec<usize>,
     flags: Vec<String>,
@@ -83,6 +84,7 @@ impl Arguments {
                 parsed.command.as_str(),
                 "run" | "run-script" | "exec" | "dlx"
             ) {
+                parsed.script = Some(arg.clone());
                 // Options after the script/executable name belong to that program,
                 // even without a `--` separator.
                 break;
@@ -257,6 +259,52 @@ fn takes_value(option: &str) -> bool {
             | "--noproxy"
             | "--local-address"
     )
+}
+
+pub(crate) fn is_supported(argv: &[String]) -> bool {
+    let parsed = Arguments::parse(argv);
+    if parsed.help {
+        return false;
+    }
+    match parsed.command.as_str() {
+        "pack" | "deploy" => true,
+        "run" | "run-script" => parsed.script.as_deref().is_some_and(is_build_script),
+        command if !command.is_empty() && !builtin(command) => is_build_script(command),
+        _ => false,
+    }
+}
+
+pub(crate) fn command_label(argv: &[String]) -> Option<String> {
+    let executable = Path::new(argv.first()?).file_name()?.to_str()?;
+    if executable != "pnpm" {
+        return None;
+    }
+    let parsed = Arguments::parse(argv);
+    if parsed.command.is_empty() {
+        return None;
+    }
+    if matches!(parsed.command.as_str(), "run" | "run-script")
+        && let Some(script) = &parsed.script
+    {
+        return Some(format!("pnpm {} {script}", parsed.command));
+    }
+    Some(format!("pnpm {}", parsed.command))
+}
+
+fn is_build_script(name: &str) -> bool {
+    matches!(name, "build" | "compile" | "bundle")
+        || name
+            .strip_prefix("build:")
+            .is_some_and(|rest| !rest.is_empty())
+        || name
+            .strip_suffix(":build")
+            .is_some_and(|rest| !rest.is_empty())
+        || name
+            .strip_prefix("compile:")
+            .is_some_and(|rest| !rest.is_empty())
+        || name
+            .strip_prefix("bundle:")
+            .is_some_and(|rest| !rest.is_empty())
 }
 
 pub(crate) fn map_args(
@@ -672,6 +720,7 @@ mod tests {
             argv: strings(argv),
             env: BTreeMap::new(),
             terminal: TerminalState::default(),
+            cargo_run: None,
         };
         crate::collection::collect(&request)
     }
@@ -824,8 +873,13 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         write(&root, "package.json", "{}");
         assert_eq!(
-            collected(&root, &root, &["pnpm", "install"]).unwrap(),
+            collected(&root, &root, &["pnpm", "build"]).unwrap(),
             ["package.json"]
+        );
+        assert!(
+            collected(&root, &root, &["pnpm", "install"])
+                .unwrap()
+                .is_empty()
         );
         assert!(
             collected(&root, &root, &["pnpm", "--help"])

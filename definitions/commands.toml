@@ -1,6 +1,6 @@
 [commands."cargo build"]
 cache = "cargo"
-path_args = ["-C", "--manifest-path", "--target-dir"]
+path_args = ["-C", "--manifest-path", "-m", "--target-dir"]
 
 [commands."cargo build".env]
 forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"]
@@ -26,29 +26,33 @@ patterns = ["*"]
 base = "cargo-workspace"
 patterns = ["Cargo.lock"]
 
-[commands."cargo check"]
-cache = "cargo"
-path_args = ["-C", "--manifest-path", "--target-dir"]
-
-[commands."cargo check".env]
-forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"]
-paths = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
-
-[commands."cargo test"]
-cache = "cargo"
-path_args = ["-C", "--manifest-path", "--target-dir"]
-
-[commands."cargo test".env]
-forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"]
-paths = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
-
 [commands."cargo run"]
 cache = "cargo"
-path_args = ["-C", "--manifest-path", "--target-dir"]
+path_args = ["-C", "--manifest-path", "-m", "--target-dir"]
 
 [commands."cargo run".env]
 forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"]
 paths = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+set = {}
+
+[commands."cargo run".cargo]
+target_dir = "target"
+default_profile = "debug"
+release_profile = "release"
+release_flags = ["--release", "-r"]
+
+[commands."cargo run".cargo.profile_dirs]
+dev = "debug"
+test = "debug"
+bench = "release"
+
+[[commands."cargo run".collect]]
+base = "cargo-output"
+patterns = ["*"]
+
+[[commands."cargo run".collect]]
+base = "cargo-workspace"
+patterns = ["Cargo.lock"]
 
 [commands.pnpm]
 cache = "pnpm"

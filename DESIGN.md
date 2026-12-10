@@ -26,7 +26,7 @@ Command definitions ship with rbuild and apply across projects. They select coll
 
 ## Compilation target
 
-Supported Cargo commands (`build`, `check`, `test`, `run`, and their aliases) compile
+Supported Cargo commands (`cargo build`/`b` and `cargo run`/`r`) compile
 for the client's platform unless the user explicitly selects a target. Carry the
 client executable's build target triple in the run request; use Cargo's build-time
 `TARGET`, not `HOST`, so cross-compiling rbuild preserves the intended client
@@ -45,9 +45,16 @@ when the client and worker use the same platform.
 
 The remote host owns its toolchains, SDKs, linkers, and target dependencies.
 Missing cross-compilation support fails through the native command without
-retrying for a different platform. `test` and `run` execute remotely and therefore
-need a suitable Cargo runner for foreign targets, or an explicit remote-compatible
-target. pnpm scripts and unknown commands (when run remotely with `--remote`) receive no inferred target.
+retrying for a different platform. `cargo run` (`r`) compiles remotely for the
+client's platform (rejecting foreign targets before compiling), collects the
+built artifacts, and executes the resulting binary locally with the user's
+application arguments, stdin, TTY, and local `CARGO_MANIFEST_DIR`. Because
+compile-time `env!("CARGO_MANIFEST_DIR")` macros bake the remote workspace path
+into remote-built binaries, `rbuild` scans synced non-test Rust sources and
+emits a warning on `stderr` for `cargo build` and `cargo run`. Non-build Cargo
+commands (`check`, `test`, etc.) do not produce retrievable build artifacts and
+run locally by default. pnpm build scripts and unknown commands (when run
+remotely with `--remote`) receive no inferred target.
 
 ## Setup
 
@@ -219,7 +226,7 @@ A long-running command remains in the foreground until it exits or the user inte
 | Scenario | Expected result |
 | --- | --- |
 | Exact execution | A recording executable receives the supplied argument array once. No flags or extra commands are added. |
-| Client compilation target | Supported Cargo commands default to the client executable's platform, including across different worker platforms. Explicit flags, environment values, and Cargo configuration override the default. Execution and collection use the same resolved target; missing toolchains never trigger a remote-platform fallback. |
+| Client compilation target | `cargo build` (`b`) and `cargo run` (`r`) default to the client executable's platform, including across different worker platforms. Explicit flags, environment values, and Cargo configuration override the default (`cargo run` rejects foreign targets that cannot execute on the client). Execution and collection use the same resolved target; missing toolchains never trigger a remote-platform fallback. |
 | Input and environment sync | A file ignored by Git but not excluded by `.rbuildignore` reaches the remote machine. Tool-owned environment defaults apply without project duplication. Project forwarding adds variables, project-set values override defaults and forwarded values, and empty values are preserved. Excluded paths are not uploaded; files at the configured remote container root stay untouched. |
 | Native I/O | Output bytes, stream placement, stdin, EOF, terminal behavior, and exit status match direct execution with the same remote environment. |
 | Working directory and paths | A nested invocation runs in the corresponding remote subdirectory. Declared absolute project paths map correctly; other arguments remain literal. |
@@ -227,7 +234,7 @@ A long-running command remains in the foreground until it exits or the user inte
 | Configured collection | All files and directory trees matched by the tool-owned patterns return to their corresponding local paths, including extra matching build files. A native shared cache can supply outputs to a fresh invocation; no earlier workspace is reused. |
 | Concurrent builds | Two invocations through aliases of one remote root start before either finishes, use distinct source and target directories, and collect their own artifacts. |
 | Native cache reuse | Two fresh Cargo invocations use configured native caches; the second builds offline with the dependency origin unavailable and reuses compiled dependency intermediates from a separate build directory. Changed source produces updated outputs. Changed compiler flags rebuild the affected dependency and change the executable's behavior; repeating those flags reuses the compiled dependency again. Compiler wrappers remain in use. |
-| pnpm support | The supplied pnpm command runs once, with no automatic install. Workspace filters, recursive scripts, path options, and script argument boundaries retain native behavior. Collect conventional and package-declared outputs, manifests, lockfiles, and tarballs. |
+| pnpm support | Built-in remote support covers `pnpm pack`, `pnpm deploy`, and build-named scripts (`build`, `build:*`, `*:build`, `compile`, `compile:*`, `bundle`, `bundle:*`). The supplied pnpm command runs once, with no automatic install. Workspace filters, recursive scripts, path options, and script argument boundaries retain native behavior. Collect conventional and package-declared outputs, manifests, lockfiles, and tarballs. Non-build pnpm commands fall back to local execution. |
 | pnpm cache reuse | A fixture registry serves a dependency whose install hook compiles a C executable. A fresh offline invocation with the registry stopped reuses that executable. Changed application source changes the collected result; a changed dependency version recompiles; an explicit side-effects cache opt-out recompiles. Each invocation has a distinct workspace and private dependency links. |
 | Local execution and fallback | `--local` and `RBUILD_LOCAL=1` run commands directly in the local working directory while ignoring `rbuild.toml`. CLI flags (`--local` / `--remote`) override `RBUILD_LOCAL`. Unsupported commands run locally by default with a notice on `stderr`, and run remotely when `--remote` is passed. |
 | Simple failure | A command failure skips collection. Missing configured files and transfer failures report errors without retrying or performing remote cleanup. |

@@ -402,6 +402,7 @@ fn worker_builds_and_collects_for_a_different_client_platform() {
             argv: vec!["cargo".into(), "build".into()],
             env: BTreeMap::new(),
             terminal: TerminalState::default(),
+            cargo_run: None,
         },
     };
     let mut child = fixture
@@ -423,7 +424,12 @@ fn worker_builds_and_collects_for_a_different_client_platform() {
     while let Some(frame) = read_frame(&mut worker_stdout).unwrap() {
         if frame.kind == RESPONSE {
             let response: WorkerResponse = serde_json::from_slice(&frame.payload).unwrap();
-            let WorkerResponse::Finished { exit_code, files } = response else {
+            let WorkerResponse::Finished {
+                exit_code,
+                files,
+                run_artifact: None,
+            } = response
+            else {
                 panic!("unexpected worker response: {response:?}");
             };
             assert_eq!(exit_code, 0);
@@ -733,7 +739,7 @@ fn cargo_rejects_shared_output_directories_before_launch() {
     assert!(!shared.exists());
     assert!(!fixture.audit.exists());
     let output = fixture
-        .command(&["cargo", "check"])
+        .command(&["cargo", "b"])
         .env("CARGO_BUILD_TARGET_DIR", &shared)
         .output()
         .unwrap();
@@ -1027,19 +1033,14 @@ process.stderr.write('script stderr\x00\xfe\n');
     assert!(archives.join("one-1.0.0.tgz").is_file());
     let invocations = fixture.invocations().len();
     let outside = fixture._temp.path().join("shared-node-modules");
-    let rejected = fixture.run(&[
-        "pnpm",
-        "install",
-        "--modules-dir",
-        outside.to_str().unwrap(),
-    ]);
+    let rejected = fixture.run(&["pnpm", "--modules-dir", outside.to_str().unwrap(), "build"]);
     assert!(!rejected.status.success());
     assert_eq!(
         fixture.invocations().len(),
         invocations,
         "invalid output paths must be rejected before launch"
     );
-    let failed = fixture.run(&["pnpm", "exec", "node", "-e", "process.exit(37)"]);
+    let failed = fixture.run(&["--remote", "pnpm", "exec", "node", "-e", "process.exit(37)"]);
     assert_eq!(failed.status.code(), Some(37));
 }
 
@@ -1179,15 +1180,10 @@ if (process.env.RBUILD_TEST_GATE) {
     }
 }
 "#).unwrap();
-    let install = |offline: bool| {
-        let mut args = vec!["pnpm", "install"];
-        args.extend(if offline {
-            vec!["--offline", "--frozen-lockfile"]
-        } else {
-            vec!["--no-frozen-lockfile"]
-        });
+    let run_build = |offline: bool| {
+        let script = if offline { "build:offline" } else { "build" };
         fixture
-            .command(&args)
+            .command(&["pnpm", script])
             .env("RBUILD_TEST_COMPILES", &compiles)
             .output()
             .unwrap()
@@ -1208,11 +1204,22 @@ if (process.env.RBUILD_TEST_GATE) {
             format!("registry={}\n", server.url),
         )
         .unwrap();
-        fs::write(fixture.local.join("package.json"), serde_json::to_vec(&serde_json::json!({
-            "name":"cache-app", "version":"1.0.0", "scripts":{"postinstall":"node build.cjs"}, "dependencies":{"cached-dep":version}
-        })).unwrap()).unwrap();
+        fs::write(
+            fixture.local.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "name":"cache-app",
+                "version":"1.0.0",
+                "scripts":{
+                    "build":"pnpm install --no-frozen-lockfile && node build.cjs",
+                    "build:offline":"pnpm install --offline --frozen-lockfile && node build.cjs"
+                },
+                "dependencies":{"cached-dep":version}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         fs::write(fixture.local.join("source.txt"), "first").unwrap();
-        success(&install(false));
+        success(&run_build(false));
         drop(server); // The second invocation cannot fetch the tarball again.
         assert!(store.is_dir());
         assert!(fixture.local.join("pnpm-lock.yaml").is_file());
@@ -1223,11 +1230,11 @@ if (process.env.RBUILD_TEST_GATE) {
         );
         fs::remove_dir_all(fixture.local.join("dist")).unwrap();
         fs::write(fixture.local.join("source.txt"), "changed app").unwrap();
-        success(&install(true));
+        success(&run_build(true));
         assert_eq!(
             fs::read_to_string(&compiles).unwrap(),
             expected_compiles,
-            "fresh installs must reuse the native compiled cache"
+            "fresh builds must reuse the native compiled cache"
         );
         assert_eq!(
             fs::read_to_string(fixture.local.join("dist/result.txt")).unwrap(),
@@ -1235,13 +1242,13 @@ if (process.env.RBUILD_TEST_GATE) {
         );
         assert!(!fixture.local.join("node_modules").exists());
     }
-    // Concurrent installs share only pnpm's native cache; each gets private
-    // links and can reach its root lifecycle script before the other exits.
+    // Concurrent builds share only pnpm's native cache; each gets private
+    // links and can reach its build script before the other exits.
     let gate = fixture._temp.path().join("pnpm-gate");
     fs::create_dir(&gate).unwrap();
     let launch = || {
         fixture
-            .command(&["pnpm", "install", "--offline", "--frozen-lockfile"])
+            .command(&["pnpm", "build:offline"])
             .env("RBUILD_TEST_COMPILES", &compiles)
             .env("RBUILD_TEST_GATE", &gate)
             .spawn()
@@ -1253,7 +1260,7 @@ if (process.env.RBUILD_TEST_GATE) {
     while fs::read_dir(&gate).unwrap().count() != 2 {
         assert!(
             std::time::Instant::now() < deadline,
-            "concurrent pnpm installs did not reach their scripts"
+            "concurrent pnpm builds did not reach their scripts"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -1276,7 +1283,7 @@ if (process.env.RBUILD_TEST_GATE) {
         settings.replace("sideEffectsCache: true", "sideEffectsCache: false"),
     )
     .unwrap();
-    success(&install(true));
+    success(&run_build(true));
     assert_eq!(
         fs::read_to_string(&compiles).unwrap(),
         "1.0.0\n2.0.0\n2.0.0\n"
@@ -1325,17 +1332,17 @@ fn session_reuses_one_worker_connection_and_kills_remote_process_group_on_client
     fs::write(&ssh_log, "").unwrap();
     success(
         &fixture
-            .command(&["cargo", "check"])
+            .command(&["cargo", "build", "--help"])
             .env("RBUILD_TEST_SSH_LOG", &ssh_log)
             .output()
             .unwrap(),
     );
-    let check_connections: Vec<_> = fs::read_to_string(&ssh_log)
+    let help_connections: Vec<_> = fs::read_to_string(&ssh_log)
         .unwrap()
         .lines()
         .map(str::to_owned)
         .collect();
-    assert_eq!(check_connections.len(), 2, "{check_connections:?}");
+    assert_eq!(help_connections.len(), 2, "{help_connections:?}");
 
     // Killing the local client abruptly must tear down the remote process group.
     let pid_file = fixture._temp.path().join("orphan.pid");
@@ -1413,7 +1420,7 @@ fn auto_prunes_older_failed_workspaces_while_skipping_active_builds() {
             .unwrap();
         assert_eq!(failed.status.code(), Some(37));
     }
-    success(&fixture.run(&["cargo", "check"]));
+    success(&fixture.run(&["cargo", "build"]));
 
     let invocations_dir = fixture.remote.join(".rbuild/invocations");
     let remaining = || -> Vec<PathBuf> {
@@ -1512,18 +1519,18 @@ fn local_flag_and_env_run_directly_without_ssh_and_ignore_rbuild_toml() {
 
     // `RBUILD_LOCAL=1` also runs locally without SSH or notice.
     let env_local = fixture
-        .command(&["cargo", "check"])
+        .command(&["cargo", "b"])
         .env("RBUILD_LOCAL", "1")
         .env("RBUILD_TEST_SSH_LOG", &ssh_log)
         .output()
         .unwrap();
     success(&env_local);
     assert!(!ssh_log.exists());
-    assert!(env_local.stderr.is_empty());
+    assert_eq!(env_local.stderr, b"native stderr\x00\xfe\n");
 
     // CLI `--remote` takes precedence over `RBUILD_LOCAL=1`.
     let remote_override = fixture
-        .command(&["--remote", "cargo", "check"])
+        .command(&["--remote", "cargo", "build"])
         .env("RBUILD_LOCAL", "1")
         .env("RBUILD_TEST_SSH_LOG", &ssh_log)
         .output()
@@ -1560,7 +1567,7 @@ fn local_flag_and_env_run_directly_without_ssh_and_ignore_rbuild_toml() {
     assert_eq!(lines[1], "local-value");
 
     // Conflicting `--local` and `--remote` flags fail with usage exit code 2.
-    let conflict = fixture.run(&["--local", "--remote", "cargo", "check"]);
+    let conflict = fixture.run(&["--local", "--remote", "cargo", "build"]);
     assert_eq!(conflict.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&conflict.stderr);
     assert!(stderr.contains("--local and --remote"), "{stderr}");
@@ -1640,6 +1647,41 @@ print(json.dumps({
         no_config_dir.canonicalize().unwrap()
     );
 
+    // Non-build Cargo and pnpm commands also fall back locally with clear notices.
+    let cargo_check = fixture
+        .command(&["cargo", "check"])
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&cargo_check);
+    assert!(!ssh_log.exists());
+    let check_stderr = String::from_utf8_lossy(&cargo_check.stderr);
+    assert!(
+        check_stderr.contains("rbuild: unsupported command \"cargo check\"; running locally"),
+        "{check_stderr}"
+    );
+
+    executable(
+        &fixture.bin.join("pnpm"),
+        "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+    );
+    let pnpm_dev = fixture
+        .command(&["pnpm", "--filter", "web", "run", "dev"])
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&pnpm_dev);
+    assert!(!ssh_log.exists());
+    let pnpm_stderr = String::from_utf8_lossy(&pnpm_dev.stderr);
+    assert!(
+        pnpm_stderr.contains("rbuild: unsupported command \"pnpm run dev\"; running locally"),
+        "{pnpm_stderr}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Vec<String>>(&pnpm_dev.stdout).unwrap(),
+        vec!["--filter", "web", "run", "dev"]
+    );
+
     // Explicit `--local` or `RBUILD_LOCAL=1` runs unsupported commands without a notice.
     for (args, env_local) in [
         (&["--local", "custom-tool", "x"][..], None),
@@ -1681,4 +1723,208 @@ print(json.dumps({
     assert_eq!(remote_info["argv"], serde_json::json!(["hello"]));
     assert_eq!(remote_info["backtrace"], "project-value");
     assert_eq!(remote_info["base"], "remote-default");
+}
+
+#[test]
+fn real_cargo_run_compiles_remotely_executes_locally_and_warns_on_manifest_dir() {
+    let fixture = Fixture::new();
+    let cargo = std::env::var_os("CARGO").expect("Cargo supplies its executable to tests");
+    fs::remove_file(fixture.bin.join("cargo")).unwrap();
+    symlink(cargo, fixture.bin.join("cargo")).unwrap();
+
+    fs::create_dir_all(fixture.local.join("src/bin")).unwrap();
+    fs::create_dir_all(fixture.local.join("examples")).unwrap();
+    fs::write(
+        fixture.local.join("Cargo.toml"),
+        "[package]\nname = \"runapp\"\nversion = \"0.1.0\"\nedition = \"2024\"\ndefault-run = \"runapp\"\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.local.join("src/main.rs"),
+        r#"use std::io::Read;
+
+const INCLUDED: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut stdin = String::new();
+    let _ = std::io::stdin().read_to_string(&mut stdin);
+    let cwd = std::env::current_dir().unwrap().display().to_string();
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let local_secret = std::env::var("LOCAL_ONLY_SECRET").unwrap_or_default();
+    let remote_base = std::env::var("RBUILD_REMOTE_BASE").unwrap_or_default();
+    assert!(INCLUDED.contains("runapp"));
+    println!("ARGS={}", args.join("|"));
+    println!("CWD={cwd}");
+    println!("MANIFEST={manifest_dir}");
+    println!("LOCAL_SECRET={local_secret}");
+    println!("REMOTE_BASE={remote_base}");
+    println!("STDIN={stdin}");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_only_macro_does_not_trigger_warning() {
+        let _ = env!("CARGO_MANIFEST_DIR");
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.local.join("src/bin/helper.rs"),
+        r#"fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!("HELPER={}", args.join(","));
+    std::process::exit(23);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.local.join("examples/demo.rs"),
+        r#"fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!("EXAMPLE={}", args.join(","));
+}
+"#,
+    )
+    .unwrap();
+
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"));
+    let ssh_log = fixture._temp.path().join("ssh-run.log");
+    let mut child = fixture
+        .command(&["cargo", "run", "--", "--hello", "world 1"])
+        .env("RUSTUP_HOME", &rustup_home)
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .env("LOCAL_ONLY_SECRET", "from-local-env")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"piped-input")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    success(&output);
+    assert!(ssh_log.exists(), "cargo run must compile remotely via SSH");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("CARGO_MANIFEST_DIR"),
+        "include_str! and #[cfg(test)] uses must not trigger warning: {stderr}"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !stdout.contains("\"reason\":\"compiler-artifact\""),
+        "Cargo JSON output must not leak to app stdout: {stdout}"
+    );
+    let mut kv = std::collections::BTreeMap::new();
+    for line in stdout.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            kv.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    assert_eq!(kv["ARGS"], "--hello|world 1");
+    assert_eq!(
+        PathBuf::from(&kv["CWD"]).canonicalize().unwrap(),
+        fixture.local.canonicalize().unwrap()
+    );
+    assert_eq!(
+        PathBuf::from(&kv["MANIFEST"]).canonicalize().unwrap(),
+        fixture.local.canonicalize().unwrap()
+    );
+    assert_eq!(kv["LOCAL_SECRET"], "from-local-env");
+    assert_eq!(kv["REMOTE_BASE"], "");
+    assert_eq!(kv["STDIN"], "piped-input");
+
+    // Short alias `cargo r --bin helper` with positional args (no `--`) and non-zero exit code.
+    let helper = fixture
+        .command(&["cargo", "r", "--bin", "helper", "alpha", "beta"])
+        .env("RUSTUP_HOME", &rustup_home)
+        .output()
+        .unwrap();
+    assert_eq!(helper.status.code(), Some(23));
+    assert_eq!(
+        String::from_utf8(helper.stdout).unwrap(),
+        "HELPER=alpha,beta\n"
+    );
+
+    // `--example` compiles remotely and executes locally.
+    let example = fixture
+        .command(&["cargo", "run", "--example", "demo", "--", "hi"])
+        .env("RUSTUP_HOME", &rustup_home)
+        .output()
+        .unwrap();
+    success(&example);
+    assert_eq!(String::from_utf8(example.stdout).unwrap(), "EXAMPLE=hi\n");
+
+    // Foreign target fails fast before compiling.
+    let foreign = fixture
+        .command(&["cargo", "run", "--target", "x86_64-unknown-none"])
+        .env("RUSTUP_HOME", &rustup_home)
+        .output()
+        .unwrap();
+    assert!(!foreign.status.success());
+    let foreign_stderr = String::from_utf8_lossy(&foreign.stderr);
+    assert!(
+        foreign_stderr.contains("cannot execute on local client platform"),
+        "{foreign_stderr}"
+    );
+
+    // Runtime compile-time `env!("CARGO_MANIFEST_DIR")` triggers a stderr warning
+    // for both `cargo build` and `cargo run`, but not for `--local`.
+    let with_macro = fs::read_to_string(fixture.local.join("src/main.rs"))
+        .unwrap()
+        .replace(
+            "assert!(INCLUDED.contains(\"runapp\"));",
+            "assert!(INCLUDED.contains(\"runapp\"));\n    let _baked = env!(\"CARGO_MANIFEST_DIR\");",
+        );
+    fs::write(fixture.local.join("src/main.rs"), with_macro).unwrap();
+
+    let build_warn = fixture
+        .command(&["cargo", "build"])
+        .env("RUSTUP_HOME", &rustup_home)
+        .output()
+        .unwrap();
+    success(&build_warn);
+    let build_stderr = String::from_utf8_lossy(&build_warn.stderr);
+    assert!(
+        build_stderr.contains(
+            "rbuild: warning: compile-time CARGO_MANIFEST_DIR macro found in src/main.rs"
+        ),
+        "{build_stderr}"
+    );
+
+    let run_warn = fixture
+        .command(&["cargo", "run", "--", "ping"])
+        .env("RUSTUP_HOME", &rustup_home)
+        .output()
+        .unwrap();
+    success(&run_warn);
+    let run_stderr = String::from_utf8_lossy(&run_warn.stderr);
+    assert!(
+        run_stderr.contains(
+            "rbuild: warning: compile-time CARGO_MANIFEST_DIR macro found in src/main.rs"
+        ),
+        "{run_stderr}"
+    );
+    assert!(
+        String::from_utf8(run_warn.stdout)
+            .unwrap()
+            .contains("ARGS=ping")
+    );
+
+    let local_run = fixture
+        .command(&["--local", "cargo", "run", "--", "local-ping"])
+        .env("RUSTUP_HOME", &rustup_home)
+        .output()
+        .unwrap();
+    success(&local_run);
+    let local_stderr = String::from_utf8_lossy(&local_run.stderr);
+    assert!(!local_stderr.contains("rbuild: warning:"), "{local_stderr}");
 }

@@ -10,6 +10,7 @@ workspace, and copies only the tool-defined build artifacts back after success.
 ```sh
 rbuild cargo build
 rbuild cargo build --release
+rbuild cargo run -- --help
 rbuild pnpm build
 rbuild pnpm --filter web run build
 rbuild --local cargo build
@@ -22,12 +23,20 @@ tool-defined build outputs are not synced back — each remote workspace is
 discarded after collection.
 
 Because `rbuild` is focused on remote builds rather than arbitrary remote
-execution, commands without a built-in definition (for example `cargo fmt` or
-`git status`) run **locally** by default with a notice on `stderr`. Pass
-`--local` (or set `RBUILD_LOCAL=1`) to run any command locally, bypassing
-`rbuild.toml` completely. Pass `--remote` to explicitly force remote execution
-(overriding `RBUILD_LOCAL` and local fallback; unsupported commands still have
-no automatic artifact collection).
+execution, only resource-intensive build and packaging commands with retrievable
+artifacts run remotely by default (`cargo build`/`b`, `cargo run`/`r` which
+compiles remotely and executes the collected binary locally, `pnpm pack`,
+`pnpm deploy`, and `pnpm` build scripts such as `build`, `build:*`, `*:build`,
+`compile`, `compile:*`, `bundle`, `bundle:*`). Commands without a built-in
+definition (for example `cargo check`, `cargo test`, `cargo fmt`,
+`pnpm install`, `pnpm dev`, or `git status`) run **locally** by default with a
+notice on `stderr`. Pass `--local` (or set `RBUILD_LOCAL=1`) to run any command
+locally, bypassing `rbuild.toml` completely. Pass `--remote` to explicitly force
+remote execution (overriding `RBUILD_LOCAL` and local fallback; unsupported
+commands still have no automatic artifact collection).
+
+See [USAGE.md](USAGE.md) for a practical usage guide, examples, and
+troubleshooting.
 
 ## Build and install
 
@@ -260,8 +269,8 @@ their names in `env.paths` as well as `env.forward`.
 
 ## Compilation target
 
-Cargo `build`, `check`, `test`, and `run` (including their short aliases) default
-to the local client's platform. An Apple Silicon Mac therefore requests
+`cargo build` (`b`) and `cargo run` (`r`) default to the local client's
+platform. An Apple Silicon Mac therefore requests
 `aarch64-apple-darwin`, even when the worker runs on Linux. The platform is the
 target triple of the client executable, including its architecture and ABI;
 detecting it does not require a local Rust installation. A client running under
@@ -290,12 +299,23 @@ configuration, the worker's environment, or `[env.set]`. See
 Normal rbuild invocations do not install toolchains or fall back to the remote platform when a
 cross-compilation fails; the build tool reports its error normally.
 
-`cargo test` and `cargo run` still execute remotely, so a foreign target requires
-a Cargo runner capable of running it. Use an explicit remote-compatible target
-for native remote execution, `cargo test --no-run` to compile tests only, or
-`--local` to run them on this machine. pnpm scripts and unrecognized commands
-forced onto the remote host with `--remote` retain their tool's target behavior;
-rbuild cannot infer a compilation target for arbitrary scripts.
+`cargo run` (`r`) compiles the target remotely for your client's platform,
+collects the built artifacts back, and executes the resulting binary **locally**
+with your program arguments, stdin, TTY, and local `CARGO_MANIFEST_DIR`. Foreign
+targets that cannot execute on the client platform are rejected before compiling
+(use `rbuild cargo build --target ...` instead). `cargo check` and `cargo test`
+do not produce retrievable build artifacts and run locally by default (with a
+notice on `stderr`). pnpm build scripts and unrecognized commands forced onto
+the remote host with `--remote` retain their tool's target behavior; rbuild
+cannot infer a compilation target for arbitrary scripts.
+
+Because remote Cargo builds compile inside a disposable remote workspace,
+compile-time `env!("CARGO_MANIFEST_DIR")` / `option_env!("CARGO_MANIFEST_DIR")`
+macros bake the remote workspace path into the binary. `rbuild` scans synced
+`.rs` files (ignoring `build.rs`, `#[cfg(test)]`, `tests/`, and compile-time
+`include_str!`/`include_bytes!`/`include!`) and prints a warning on `stderr`
+when it finds them; prefer `std::env::var("CARGO_MANIFEST_DIR")` at runtime or
+run with `--local`.
 
 ## Cache reuse
 
@@ -305,10 +325,10 @@ compiled artifacts across fresh workspaces. The native tool decides when cached
 artifacts are valid and handles concurrent access. Rbuild does not copy old target
 directories or maintain idle workspaces.
 
-Cargo and pnpm have bundled support. Cargo `build`, `check`, `test`, and `run`
-(and their short aliases) use the same Cargo cache policy. Other programs forced
-to run remotely with `--remote` keep their existing remote cache settings and
-receive no automatic cache setup.
+Cargo and pnpm have bundled support. `cargo build` (`b`) and `cargo run` (`r`)
+use the Cargo cache policy. Other programs forced to run remotely with
+`--remote` keep their existing remote cache settings and receive no automatic
+cache setup.
 The runner keeps its remote `HOME`, `CARGO_HOME`, compiler wrapper settings, and
 other native cache configuration unless your environment settings override them.
 Use absolute remote paths for shared caches so they survive workspace cleanup.
@@ -336,12 +356,12 @@ belongs to the invocation.
 See [Cargo's cache documentation](https://doc.rust-lang.org/cargo/reference/build-cache.html)
 and [sccache's Rust support](https://github.com/mozilla/sccache/blob/main/docs/Rust.md).
 
-Cargo `build`, `check`, `test`, and `run` validate final target directories before
-execution. Use workspace-relative paths, or local absolute
-project paths in declared options/forwarded variables. External final target
-directories and symlinks escaping the workspace are rejected; native intermediate
-cache settings such as `build.build-dir` remain under Cargo's control. Ordinary Cargo
-configurations selecting a relative target directory continue to work.
+`cargo build` and `cargo run` validate final target directories before execution. Use
+workspace-relative paths, or local absolute project paths in declared
+options/forwarded variables. External final target directories and symlinks
+escaping the workspace are rejected; native intermediate cache settings such as
+`build.build-dir` remain under Cargo's control. Ordinary Cargo configurations
+selecting a relative target directory continue to work.
 
 ## Collection
 
@@ -368,10 +388,9 @@ default with a notice on `stderr`; when forced remotely with `--remote`, they
 execute using the project's environment settings with no automatic collection.
 Collection never parses command output or invokes Cargo again.
 
-Cargo `check`, `test`, and `run` share the Cargo environment and path defaults but
-do not collect files. The native short forms `b`, `c`, `t`, and `r` are also
-recognized. Cargo build collection resolves nested workspaces, explicit target
-directories, target triples, profiles, and ordinary Cargo configuration files.
+The native short forms `cargo b` and `cargo r` are also recognized. Cargo build
+and run collection resolves nested workspaces, explicit target directories,
+target triples, profiles, and ordinary Cargo configuration files.
 
 ## Failures and limits
 
@@ -402,17 +421,25 @@ not suspend the local client job; full shell job control is not implemented.
 
 ## pnpm
 
-Rbuild executes the supplied pnpm command exactly once. It does **not** insert
-`pnpm install`, `--offline`, or `--frozen-lockfile`. Install commands, scripts and
-their shorthand forms, `exec`, `dlx`, workspace filters, and recursive commands
-keep their native behavior. Install Node.js and the required pnpm version on the
-remote machine; rbuild does not select a different package manager version.
+Rbuild supports `pnpm` build and packaging commands: `pnpm pack`, `pnpm deploy`,
+and build-named scripts (`build`, `build:*`, `*:build`, `compile`, `compile:*`,
+`bundle`, `bundle:*` — both shorthand and via `run`/`run-script`, with workspace
+filters and recursive flags). Non-build `pnpm` commands (`install`, `add`,
+`remove`, `update`, `dev`, `start`, `test`, `lint`, `format`, `exec`, `dlx`,
+`ls`, etc.) run locally by default with a notice on `stderr`.
 
-Each invocation has a fresh source tree and its own `node_modules`. An earlier
-`rbuild pnpm install` warms the shared store and returns lockfiles, but its
-`node_modules` is removed with that invocation. A subsequent `rbuild pnpm build`
-needs dependencies supplied by uploaded inputs or by the script/native pnpm
-settings you chose. Rbuild performs no implicit dependency preparation.
+Rbuild executes the supplied pnpm command exactly once. It does **not** insert
+`pnpm install`, `--offline`, or `--frozen-lockfile`. Install Node.js and the
+required pnpm version on the remote machine; rbuild does not select a different
+package manager version.
+
+Each invocation has a fresh source tree and its own `node_modules`. A remote
+`rbuild pnpm build` needs dependencies supplied by uploaded inputs or installed
+by the build script/native pnpm settings you chose (for example, a build script
+that runs `pnpm install --frozen-lockfile` before building). Rbuild performs no
+implicit dependency preparation and never copies `node_modules` back to your
+local checkout (except for `pnpm deploy`, which intentionally packages portable
+dependencies).
 
 pnpm already places its content-addressed package store outside the project by
 default. Rbuild preserves that store, the native side-effects cache for compiled

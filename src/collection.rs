@@ -126,6 +126,7 @@ mod tests {
             argv: args.iter().map(ToString::to_string).collect(),
             env: BTreeMap::new(),
             terminal: TerminalState::default(),
+            cargo_run: None,
         }
     }
 

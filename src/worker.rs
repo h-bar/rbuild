@@ -1,7 +1,7 @@
 use crate::protocol::{
-    Frame, FrameReader, REQUEST, RESIZE, RESPONSE, RunRequest, SIGNAL, STDERR, STDIN, STDIN_CREDIT,
-    STDIN_EOF, STDOUT, TTY, TerminalSize, TerminalState, WorkerRequest, WorkerResponse, read_frame,
-    write_frame,
+    CargoMessageFormat, Frame, FrameReader, REQUEST, RESIZE, RESPONSE, RunRequest, SIGNAL, STDERR,
+    STDIN, STDIN_CREDIT, STDIN_EOF, STDOUT, TTY, TerminalSize, TerminalState, WorkerRequest,
+    WorkerResponse, read_frame, write_frame,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::VecDeque;
@@ -79,6 +79,13 @@ fn workspace_root(root: &Path) -> Result<std::path::PathBuf> {
     Ok(root)
 }
 
+#[derive(Clone, Copy)]
+enum StdoutMode {
+    RelayOnly,
+    CaptureOnly,
+    CaptureAndRelay,
+}
+
 fn execute(request: &RunRequest, input: &mut File, output: &mut impl Write) -> WorkerResponse {
     let mut request = request.clone();
     let defaults = match crate::cache::prepare(&request) {
@@ -88,23 +95,53 @@ fn execute(request: &RunRequest, input: &mut File, output: &mut impl Write) -> W
     for (name, value) in defaults {
         request.env.entry(name).or_insert(value);
     }
-    // Execution and collection must see the same resolved target and cache settings.
-    let status = match run_command(&request, input, output) {
-        Ok(status) => status,
-        Err(error) => return error_response("execution", error),
+    let (exec_argv, stdout_mode) = match &request.cargo_run {
+        Some(run_options) => {
+            let argv = match crate::cargo::prepare_run_build_argv(&request, run_options) {
+                Ok(argv) => argv,
+                Err(error) => return error_response("execution", error),
+            };
+            let mode = match run_options.message_format {
+                CargoMessageFormat::InjectJson => StdoutMode::CaptureOnly,
+                CargoMessageFormat::UserJson => StdoutMode::CaptureAndRelay,
+                CargoMessageFormat::NonJson => StdoutMode::RelayOnly,
+            };
+            (argv, mode)
+        }
+        None => (request.argv.clone(), StdoutMode::RelayOnly),
     };
+    // Execution and collection must see the same resolved target and cache settings.
+    let (status, captured_stdout) =
+        match run_command(&request, &exec_argv, stdout_mode, input, output) {
+            Ok(result) => result,
+            Err(error) => return error_response("execution", error),
+        };
     let exit_code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    let files = if status.success() {
-        match crate::collection::collect(&request) {
+    let (files, run_artifact) = if status.success() {
+        let files = match crate::collection::collect(&request) {
             Ok(files) => files,
             Err(error) => return error_response("collection", error),
-        }
+        };
+        let artifact = match &request.cargo_run {
+            Some(run_options) => {
+                match crate::cargo::resolve_run_artifact(&request, run_options, &captured_stdout) {
+                    Ok(artifact) => Some(artifact),
+                    Err(error) => return error_response("collection", error),
+                }
+            }
+            None => None,
+        };
+        (files, artifact)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
-    WorkerResponse::Finished { exit_code, files }
+    WorkerResponse::Finished {
+        exit_code,
+        files,
+        run_artifact,
+    }
 }
 
 fn error_response(phase: &str, error: anyhow::Error) -> WorkerResponse {
@@ -116,9 +153,11 @@ fn error_response(phase: &str, error: anyhow::Error) -> WorkerResponse {
 
 fn run_command(
     request: &RunRequest,
+    argv: &[String],
+    stdout_mode: StdoutMode,
     input: &mut File,
     output: &mut impl Write,
-) -> Result<ExitStatus> {
+) -> Result<(ExitStatus, Vec<u8>)> {
     let root = workspace_root(Path::new(&request.root))?;
     let cwd = Path::new(&request.cwd);
     ensure!(
@@ -127,10 +166,17 @@ fn run_command(
     );
     let cwd = fs::canonicalize(cwd).with_context(|| format!("resolve {}", cwd.display()))?;
     crate::paths::require_within(&cwd, &root)?;
-    let (program, args) = request.argv.split_first().context("missing command")?;
+    let (program, args) = argv.split_first().context("missing command")?;
     let mut command = Command::new(program);
     command.args(args).current_dir(&cwd);
-    let state = &request.terminal;
+    let mut state = request.terminal.clone();
+    if matches!(
+        stdout_mode,
+        StdoutMode::CaptureOnly | StdoutMode::CaptureAndRelay
+    ) {
+        // Keep captured Cargo JSON output on a raw pipe without PTY line mangling.
+        state.stdout_tty = false;
+    }
     if (state.stdin_tty || state.stdout_tty || state.stderr_tty)
         && let Some(term) = &state.term
     {
@@ -138,9 +184,10 @@ fn run_command(
     }
     command.envs(&request.env).env("PWD", &cwd);
     let _nonblocking = NonblockingGuard::new(input).context("configure worker input")?;
-    let mut process = Process::spawn(command, state)
+    let mut process = Process::spawn(command, &state, stdout_mode)
         .with_context(|| format!("launch {program:?} in {}", cwd.display()))?;
-    process.relay(input, output)
+    let status = process.relay(input, output)?;
+    Ok((status, std::mem::take(&mut process.captured_stdout)))
 }
 
 struct NonblockingGuard {
@@ -167,12 +214,17 @@ struct Process {
     child: Child,
     stdin: Option<CommandInput>,
     outputs: Vec<CommandOutput>,
+    captured_stdout: Vec<u8>,
     controlling: Option<RawFd>,
     reaped: bool,
 }
 
 impl Process {
-    fn spawn(mut command: Command, state: &TerminalState) -> io::Result<Self> {
+    fn spawn(
+        mut command: Command,
+        state: &TerminalState,
+        stdout_mode: StdoutMode,
+    ) -> io::Result<Self> {
         let size = window_size(state.rows, state.cols);
         let stdout = state.stdout_tty.then(|| Pty::open(&size)).transpose()?;
         let stderr = state.stderr_tty.then(|| Pty::open(&size)).transpose()?;
@@ -213,15 +265,22 @@ impl Process {
         }
 
         let mut child = command.spawn()?;
-        set_up_process(&mut child, input_master, stdout, stderr, input_only).map(
-            |(stdin, outputs)| Self {
-                child,
-                stdin: Some(stdin),
-                outputs,
-                controlling,
-                reaped: false,
-            },
+        set_up_process(
+            &mut child,
+            input_master,
+            stdout,
+            stderr,
+            input_only,
+            stdout_mode,
         )
+        .map(|(stdin, outputs)| Self {
+            child,
+            stdin: Some(stdin),
+            outputs,
+            captured_stdout: Vec::new(),
+            controlling,
+            reaped: false,
+        })
     }
 
     fn relay(&mut self, input: &mut File, wire: &mut impl Write) -> Result<ExitStatus> {
@@ -234,7 +293,7 @@ impl Process {
                 // A descendant can still hold a stream open after the command has exited.
                 // Drain bytes already readable without waiting for that handle to close.
                 for output in &mut self.outputs {
-                    while output.read_into(wire)? {}
+                    while output.read_into(wire, &mut self.captured_stdout)? {}
                 }
                 return Ok(status);
             }
@@ -264,7 +323,7 @@ impl Process {
 
             for (output, descriptor) in self.outputs.iter_mut().zip(&descriptors[2..]) {
                 if descriptor.revents != 0 {
-                    output.read_into(wire)?;
+                    output.read_into(wire, &mut self.captured_stdout)?;
                 }
             }
             if descriptors[1].revents != 0
@@ -282,7 +341,7 @@ impl Process {
                         if let Some(status) = self.child.try_wait()? {
                             self.reaped = true;
                             for output in &mut self.outputs {
-                                while output.read_into(wire)? {}
+                                while output.read_into(wire, &mut self.captured_stdout)? {}
                             }
                             return Ok(status);
                         }
@@ -395,6 +454,7 @@ fn set_up_process(
     stdout: Option<Pty>,
     stderr: Option<Pty>,
     input_only: Option<Pty>,
+    stdout_mode: StdoutMode,
 ) -> io::Result<(CommandInput, Vec<CommandOutput>)> {
     let tty = input.is_some();
     let file = input.unwrap_or_else(|| File::from(OwnedFd::from(child.stdin.take().unwrap())));
@@ -405,12 +465,29 @@ fn set_up_process(
         pending: VecDeque::new(),
         eof: false,
     };
+    let (capture_stdout, relay_stdout) = match stdout_mode {
+        StdoutMode::RelayOnly => (false, true),
+        StdoutMode::CaptureOnly => (true, false),
+        StdoutMode::CaptureAndRelay => (true, true),
+    };
     let mut outputs = vec![
-        CommandOutput::new(STDOUT, stdout, child.stdout.take().map(OwnedFd::from))?,
-        CommandOutput::new(STDERR, stderr, child.stderr.take().map(OwnedFd::from))?,
+        CommandOutput::new(
+            STDOUT,
+            stdout,
+            child.stdout.take().map(OwnedFd::from),
+            capture_stdout,
+            relay_stdout,
+        )?,
+        CommandOutput::new(
+            STDERR,
+            stderr,
+            child.stderr.take().map(OwnedFd::from),
+            false,
+            true,
+        )?,
     ];
     if let Some(pty) = input_only {
-        outputs.push(CommandOutput::new(TTY, Some(pty), None)?);
+        outputs.push(CommandOutput::new(TTY, Some(pty), None, false, true)?);
     }
     Ok((stdin, outputs))
 }
@@ -480,10 +557,18 @@ struct CommandOutput {
     kind: u8,
     tty: bool,
     open: bool,
+    capture: bool,
+    relay: bool,
 }
 
 impl CommandOutput {
-    fn new(kind: u8, pty: Option<Pty>, pipe: Option<OwnedFd>) -> io::Result<Self> {
+    fn new(
+        kind: u8,
+        pty: Option<Pty>,
+        pipe: Option<OwnedFd>,
+        capture: bool,
+        relay: bool,
+    ) -> io::Result<Self> {
         let tty = pty.is_some();
         let file = match pty {
             Some(pty) => pty.master,
@@ -495,10 +580,12 @@ impl CommandOutput {
             kind,
             tty,
             open: true,
+            capture,
+            relay,
         })
     }
 
-    fn read_into(&mut self, wire: &mut impl Write) -> io::Result<bool> {
+    fn read_into(&mut self, wire: &mut impl Write, captured: &mut Vec<u8>) -> io::Result<bool> {
         if !self.open {
             return Ok(false);
         }
@@ -506,7 +593,12 @@ impl CommandOutput {
         match self.file.read(&mut buffer) {
             Ok(0) => self.open = false,
             Ok(read) => {
-                write_frame(wire, self.kind, &buffer[..read])?;
+                if self.capture {
+                    captured.extend_from_slice(&buffer[..read]);
+                }
+                if self.relay {
+                    write_frame(wire, self.kind, &buffer[..read])?;
+                }
                 return Ok(true);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(true),
@@ -647,6 +739,7 @@ mod tests {
             argv: args.iter().map(|arg| (*arg).to_owned()).collect(),
             env: Default::default(),
             terminal,
+            cargo_run: None,
         }
     }
 
@@ -657,11 +750,15 @@ mod tests {
         output.set_read_timeout(timeout).unwrap();
         control.set_write_timeout(timeout).unwrap();
         let handle = thread::spawn(move || {
+            let argv = request.argv.clone();
             run_command(
                 &request,
+                &argv,
+                StdoutMode::RelayOnly,
                 &mut File::from(OwnedFd::from(input)),
                 &mut File::from(OwnedFd::from(wire)),
             )
+            .map(|(status, _)| status)
         });
         (control, output, handle)
     }

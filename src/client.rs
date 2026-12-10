@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::thread;
@@ -13,10 +14,13 @@ use anyhow::{Context, Result, bail, ensure};
 use signal_hook::consts::signal::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGWINCH};
 use signal_hook::iterator::Signals;
 
+use crate::cargo::CargoRunInvocation;
 use crate::config::{Project, prepare_invocation};
+use crate::paths::join_path;
 use crate::protocol::{
-    REQUEST, RESIZE, RESPONSE, SIGNAL, STDERR, STDIN, STDIN_CREDIT, STDIN_EOF, STDOUT, TTY,
-    TerminalSize, TerminalState, WorkerRequest, WorkerResponse, read_frame, write_frame,
+    CargoMessageFormat, REQUEST, RESIZE, RESPONSE, RunArtifact, SIGNAL, STDERR, STDIN,
+    STDIN_CREDIT, STDIN_EOF, STDOUT, TTY, TerminalSize, TerminalState, WorkerRequest,
+    WorkerResponse, read_frame, write_frame,
 };
 use crate::sync;
 
@@ -48,9 +52,41 @@ pub fn run(argv: Vec<String>, mode: ExecutionMode) -> Result<i32> {
     let environment: BTreeMap<String, String> = env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
-    let terminal = terminal_state(environment.get("TERM").cloned());
     let ignore = sync::read_ignore(&project.root)?;
     let local_excludes = sync::excluded_paths(&project.root, ignore.as_deref())?;
+
+    let cargo_run = crate::cargo::parse_cargo_run(&argv).filter(|run| !run.no_exec);
+    let remote_argv = cargo_run
+        .as_ref()
+        .map(|run| run.build_argv.clone())
+        .unwrap_or_else(|| argv.clone());
+    if crate::definitions::is_cargo_build_or_run(&argv)
+        && !crate::cargo::is_no_op_invocation(&remote_argv)
+    {
+        let include_tests = remote_argv
+            .iter()
+            .skip(1)
+            .take_while(|arg| *arg != "--")
+            .any(|arg| matches!(arg.as_str(), "--tests" | "--all-targets"));
+        let files = crate::cargo::find_compile_time_manifest_dir_uses(
+            &project.root,
+            &local_excludes,
+            include_tests,
+        );
+        warn_compile_time_manifest_dir(&files);
+    }
+
+    let mut terminal = terminal_state(environment.get("TERM").cloned());
+    if let Some(run) = &cargo_run {
+        // Reserve stdin for the compiled binary that will run locally after compilation.
+        terminal.stdin_tty = false;
+        if matches!(
+            run.options.message_format,
+            CargoMessageFormat::InjectJson | CargoMessageFormat::UserJson
+        ) {
+            terminal.stdout_tty = false;
+        }
+    }
 
     let mut worker = WorkerConnection::connect(&project)?;
     let WorkerResponse::Prepared {
@@ -65,8 +101,9 @@ pub fn run(argv: Vec<String>, mode: ExecutionMode) -> Result<i32> {
         bail!("unexpected response while preparing remote workspace");
     };
     project.config.remote.root = Some(root.clone());
-    let mut request = prepare_invocation(&project, &cwd, &argv, &environment, terminal)?;
+    let mut request = prepare_invocation(&project, &cwd, &remote_argv, &environment, terminal)?;
     request.cache_root = Some(cache_root);
+    request.cargo_run = cargo_run.as_ref().map(|run| run.options.clone());
     sync::upload(&project, &local_excludes)?;
 
     let TerminalSize { rows, cols } = terminal_size();
@@ -74,7 +111,12 @@ pub fn run(argv: Vec<String>, mode: ExecutionMode) -> Result<i32> {
     request.terminal.cols = cols;
     let terminal = request.terminal.clone();
     worker.send(&WorkerRequest::Run { request })?;
-    let WorkerResponse::Finished { exit_code, files } = run_command(&mut worker, &terminal)? else {
+    let WorkerResponse::Finished {
+        exit_code,
+        files,
+        run_artifact,
+    } = run_command(&mut worker, &terminal, cargo_run.is_none())?
+    else {
         bail!("unexpected response after remote command");
     };
     if exit_code == 0 {
@@ -88,6 +130,15 @@ pub fn run(argv: Vec<String>, mode: ExecutionMode) -> Result<i32> {
         );
     }
     worker.close()?;
+    if exit_code != 0 {
+        return Ok(exit_code);
+    }
+    if let Some(run) = cargo_run {
+        let artifact = run_artifact.context(
+            "remote worker did not return an executable for cargo run (update the remote rbuild worker with 'rbuild setup')",
+        )?;
+        return run_local_cargo_artifact(&project, &cwd, &run, &artifact);
+    }
     Ok(exit_code)
 }
 
@@ -147,6 +198,78 @@ fn run_local(argv: &[String], notify_unsupported: bool) -> Result<i32> {
     }
     let error = Command::new(program).args(args).exec();
     Err(error).with_context(|| format!("execute local command {program:?}"))
+}
+
+fn warn_compile_time_manifest_dir(files: &[String]) {
+    if files.is_empty() {
+        return;
+    }
+    let summary = if files.len() <= 3 {
+        files.join(", ")
+    } else {
+        format!("{} (and {} more)", files[..3].join(", "), files.len() - 3)
+    };
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "rbuild: warning: compile-time CARGO_MANIFEST_DIR macro found in {summary}; in remote builds env!(\"CARGO_MANIFEST_DIR\") bakes the remote workspace path into the binary. Prefer std::env::var(\"CARGO_MANIFEST_DIR\") at runtime or run with --local."
+    );
+    let _ = stderr.flush();
+}
+
+fn run_local_cargo_artifact(
+    project: &Project,
+    cwd: &Path,
+    run: &CargoRunInvocation,
+    artifact: &RunArtifact,
+) -> Result<i32> {
+    let executable = join_path(&project.root, Path::new(&artifact.executable));
+    let manifest_dir = join_path(&project.root, Path::new(&artifact.manifest_dir));
+    let mut command = Command::new(&executable);
+    command
+        .args(&run.app_args)
+        .env("CARGO_MANIFEST_DIR", &manifest_dir);
+    if let Some(dir) = &run.chdir {
+        command.current_dir(cwd.join(dir));
+    }
+    if let Some((var_name, value)) = local_library_path(&project.root, &artifact.library_dirs) {
+        command.env(var_name, value);
+    }
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    let error = command.exec();
+    Err(error).with_context(|| format!("execute collected binary {}", executable.display()))
+}
+
+fn local_library_path(
+    project_root: &Path,
+    library_dirs: &[String],
+) -> Option<(&'static str, OsString)> {
+    if library_dirs.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    let var_name = "DYLD_FALLBACK_LIBRARY_PATH";
+    #[cfg(not(target_os = "macos"))]
+    let var_name = "LD_LIBRARY_PATH";
+
+    let mut paths: Vec<PathBuf> = library_dirs
+        .iter()
+        .map(|dir| join_path(project_root, Path::new(dir)))
+        .collect();
+    if let Some(existing) = env::var_os(var_name) {
+        paths.extend(env::split_paths(&existing));
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = env::var_os("HOME") {
+                paths.push(PathBuf::from(home).join("lib"));
+            }
+            paths.push(PathBuf::from("/usr/local/lib"));
+            paths.push(PathBuf::from("/usr/lib"));
+        }
+    }
+    env::join_paths(paths).ok().map(|joined| (var_name, joined))
 }
 
 struct WorkerConnection {
@@ -259,7 +382,11 @@ impl Drop for WorkerConnection {
     }
 }
 
-fn run_command(worker: &mut WorkerConnection, terminal: &TerminalState) -> Result<WorkerResponse> {
+fn run_command(
+    worker: &mut WorkerConnection,
+    terminal: &TerminalState,
+    relay_stdin: bool,
+) -> Result<WorkerResponse> {
     let start = read_frame(&mut worker.stdout)
         .context("read remote worker startup")?
         .context("SSH connection closed before the remote worker started the command")?;
@@ -278,10 +405,15 @@ fn run_command(worker: &mut WorkerConnection, terminal: &TerminalState) -> Resul
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP, SIGCONT, SIGWINCH])
         .context("listen for local terminal events")?;
     let signal_handle = signals.handle();
-    let raw = terminal.stdin_tty.then(RawTerminal::new).transpose()?;
+    let raw = (relay_stdin && terminal.stdin_tty)
+        .then(RawTerminal::new)
+        .transpose()?;
     let writer = Mutex::new(worker.stdin.take().expect("piped SSH stdin"));
+    if !relay_stdin {
+        let _ = write_frame(&mut *writer.lock().expect("SSH input lock"), STDIN_EOF, &[]);
+    }
     let response = thread::scope(|scope| {
-        let input = scope.spawn(|| forward_input(&writer, &credit));
+        let input = relay_stdin.then(|| scope.spawn(|| forward_input(&writer, &credit)));
         let control = scope.spawn(|| forward_signals(&writer, &mut signals, raw.as_ref()));
         let response = worker.receive(Some(&credit));
         credit.close();
@@ -289,7 +421,9 @@ fn run_command(worker: &mut WorkerConnection, terminal: &TerminalState) -> Resul
         if response.is_err() {
             worker.terminate();
         }
-        input.join().expect("stdin relay");
+        if let Some(input) = input {
+            input.join().expect("stdin relay");
+        }
         control.join().expect("signal relay");
         response
     });

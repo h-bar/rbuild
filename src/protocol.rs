@@ -45,6 +45,41 @@ pub struct RunRequest {
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub terminal: TerminalState,
+    /// When set, the remote worker builds a runnable Cargo artifact and returns
+    /// its project-relative path so the local client can execute it natively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_run: Option<CargoRunOptions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CargoRunOptions {
+    pub example: bool,
+    pub target_name: Option<String>,
+    pub package: Option<String>,
+    pub message_format: CargoMessageFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CargoMessageFormat {
+    /// Worker appends `--message-format=json-render-diagnostics` and captures JSON stdout privately.
+    InjectJson,
+    /// User requested a JSON `--message-format`; worker parses stdout JSON and also relays it.
+    UserJson,
+    /// User requested a non-JSON `--message-format` (such as `short`); worker relays stdout and
+    /// resolves the executable from the Cargo layout and manifest.
+    NonJson,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RunArtifact {
+    /// Executable path relative to the project root.
+    pub executable: String,
+    /// Package manifest directory relative to the project root.
+    pub manifest_dir: String,
+    /// Dynamic library search directories relative to the project root.
+    #[serde(default)]
+    pub library_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -87,6 +122,8 @@ pub enum WorkerResponse {
     Finished {
         exit_code: i32,
         files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_artifact: Option<RunArtifact>,
     },
     Error {
         phase: String,

@@ -192,6 +192,7 @@ pub fn prepare_invocation(
         argv,
         env,
         terminal,
+        cargo_run: None,
     })
 }
 
@@ -205,11 +206,11 @@ fn map_args(argv: &mut [String], options: &[String], local: &Path, remote: &Path
             if options.iter().any(|option| option == name) {
                 *arg = format!("{name}={}", map_value(value, local, remote)?);
             }
-        } else if arg.starts_with("-C")
+        } else if (arg.starts_with("-C") || arg.starts_with("-m"))
             && arg.len() > 2
-            && options.iter().any(|option| option == "-C")
+            && options.iter().any(|option| option == &arg[..2])
         {
-            *arg = format!("-C{}", map_value(&arg[2..], local, remote)?);
+            *arg = format!("{}{}", &arg[..2], map_value(&arg[2..], local, remote)?);
         } else if options.contains(arg)
             && let Some(value) = args.next()
         {
