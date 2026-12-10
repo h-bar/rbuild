@@ -1,3 +1,4 @@
+//! Automatic remote `rbuild` worker version matching and atomic remote updates.
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -7,8 +8,8 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::sync::shell_quote;
 use crate::config::Project;
-use crate::sync::shell_quote;
 
 pub(crate) const CLIENT_VERSION_STRING: &str = env!("RBUILD_VERSION_STRING");
 const CLIENT_BUILD_REV: &str = env!("RBUILD_BUILD_REV");

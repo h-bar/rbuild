@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::definitions::{self, Environment};
 use crate::paths::{join_path, lexical_absolute, map_value, path_string};
 use crate::protocol::{RunRequest, TerminalState};
+use crate::tools::definitions::{self, Environment};
 
 pub(crate) const DEFAULT_IGNORE_PATTERNS: &[&str] =
     &[".git", "target/", "node_modules/", ".DS_Store"];
@@ -190,7 +190,7 @@ impl Project {
             let Some(project_toml) = read_raw_project_config(&path)? else {
                 continue;
             };
-            if crate::sync::is_path_excluded(ancestor, &start)? {
+            if crate::client::sync::is_path_excluded(ancestor, &start)? {
                 ignored_boundary = Some(ancestor.to_owned());
                 break;
             }
@@ -413,7 +413,12 @@ pub fn prepare_invocation(
     let mut argv = argv.to_owned();
     if let Some(definition) = definition {
         if definition.pnpm.is_some() {
-            crate::pnpm::map_args(&mut argv, &definition.path_args, &project.root, remote_root)?;
+            crate::tools::pnpm::map_args(
+                &mut argv,
+                &definition.path_args,
+                &project.root,
+                remote_root,
+            )?;
         } else {
             map_args(&mut argv, &definition.path_args, &project.root, remote_root)?;
         }

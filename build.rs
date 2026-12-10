@@ -19,7 +19,7 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=definitions/commands.toml");
     println!("cargo:rerun-if-changed=scripts/setup-linux.sh");
-    println!("cargo:rerun-if-changed=src");
+    watch_tree(&root.join("src"));
     watch_git_metadata(root);
 
     let (rev, git_rev, dirty) = resolve_revision(root);
@@ -121,5 +121,37 @@ fn watch_git_metadata(root: &Path) {
     let index = git_dir.join("index");
     if index.is_file() {
         println!("cargo:rerun-if-changed={}", index.display());
+    }
+}
+
+fn watch_tree(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            watch_tree(&path);
+        } else if meta.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
 }

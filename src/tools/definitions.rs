@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
-const BUILTIN_DEFINITIONS: &str = include_str!("../definitions/commands.toml");
+const BUILTIN_DEFINITIONS: &str = include_str!("../../definitions/commands.toml");
 
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -87,7 +87,7 @@ pub(crate) fn find(argv: &[String]) -> Option<&'static CommandDefinition> {
         };
     }
     if executable == "pnpm" {
-        return crate::pnpm::is_supported(argv)
+        return super::pnpm::is_supported(argv)
             .then(|| definitions.commands.get("pnpm"))
             .flatten();
     }
@@ -102,7 +102,7 @@ pub(crate) fn command_label(argv: &[String]) -> String {
     if let Some(subcommand) = cargo_subcommand(argv) {
         return format!("cargo {subcommand}");
     }
-    if let Some(label) = crate::pnpm::command_label(argv) {
+    if let Some(label) = super::pnpm::command_label(argv) {
         return label;
     }
     argv.first().cloned().unwrap_or_default()

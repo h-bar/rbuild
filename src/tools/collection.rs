@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use glob::{MatchOptions, Pattern};
 
-use crate::definitions::{self, CollectionBase};
+use super::definitions::{self, CollectionBase};
 use crate::paths::{canonicalize, path_string, require_within, validate_collected_path};
 use crate::protocol::RunRequest;
 
@@ -33,9 +33,9 @@ fn collect_with_environment(
         return Ok(Vec::new());
     };
     if let Some(pnpm) = &definition.pnpm {
-        return crate::pnpm::collect(request, pnpm);
+        return super::pnpm::collect(request, pnpm);
     }
-    if definition.cargo.is_some() && crate::cargo::is_no_op_invocation(&request.argv) {
+    if definition.cargo.is_some() && super::cargo::is_no_op_invocation(&request.argv) {
         return Ok(Vec::new());
     }
     if definition.collect.is_empty() {
@@ -56,7 +56,7 @@ fn collect_with_environment(
         .cargo
         .as_ref()
         .map(|definition| {
-            crate::cargo::layout(
+            super::cargo::layout(
                 &root,
                 &cwd,
                 &request.argv,

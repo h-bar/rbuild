@@ -4,8 +4,8 @@ use std::ffi::OsString;
 
 use anyhow::Result;
 
-use crate::cargo::PreparedEnv;
-use crate::definitions::{self, CacheKind};
+use super::cargo::PreparedEnv;
+use super::definitions::{self, CacheKind};
 use crate::protocol::RunRequest;
 
 pub(crate) fn prepare(request: &RunRequest) -> Result<PreparedEnv> {
@@ -17,12 +17,12 @@ fn prepare_with_environment(
     inherited: impl Fn(&str) -> Option<OsString>,
 ) -> Result<PreparedEnv> {
     match definitions::find(&request.argv).and_then(|definition| definition.cache) {
-        Some(CacheKind::Cargo) => crate::cargo::prepare(request, inherited),
+        Some(CacheKind::Cargo) => super::cargo::prepare(request, inherited),
         // pnpm already uses a persistent, content-addressed store and native
         // side-effects cache by default. Preserve its version-specific config,
         // build approvals, remote cache, and concurrent store access unchanged.
         Some(CacheKind::Pnpm) => {
-            crate::pnpm::validate(request)?;
+            super::pnpm::validate(request)?;
             Ok(PreparedEnv::default())
         }
         None => Ok(PreparedEnv::default()),
