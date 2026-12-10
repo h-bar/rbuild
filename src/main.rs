@@ -36,7 +36,7 @@ fn main() {
             code
         }
         Ok(Action::Version) => {
-            println!("rbuild {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", env!("RBUILD_VERSION_STRING"));
             0
         }
         Err(message) => {

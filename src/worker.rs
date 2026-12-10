@@ -59,11 +59,18 @@ fn prepare(
     crate::locations::create_private(&locations.root)?;
     let (root, lock) = crate::workspace::create(&locations.root)?;
     crate::locations::create_private(&locations.cache)?;
+    let executable = std::env::current_exe()
+        .ok()
+        .and_then(|path| fs::canonicalize(&path).ok().or(Some(path)))
+        .and_then(|path| crate::paths::path_string(&path).ok());
     Ok((
         WorkerResponse::Prepared {
             base: crate::paths::path_string(&locations.root.canonicalize()?)?,
             cache_root: crate::paths::path_string(&locations.cache.canonicalize()?)?,
             root: crate::paths::path_string(&root)?,
+            version: Some(env!("RBUILD_VERSION_STRING").to_owned()),
+            target: Some(env!("RBUILD_TARGET").to_owned()),
+            executable,
         },
         lock,
     ))

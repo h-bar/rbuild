@@ -12,5 +12,6 @@ mod pnpm;
 pub mod protocol;
 pub mod setup;
 pub mod sync;
+mod update;
 pub mod worker;
 mod workspace;

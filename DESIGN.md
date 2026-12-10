@@ -75,7 +75,12 @@ configuration, or project target selection. Existing target environment values
 remain explicit overrides. SDK archives and matching toolchain builds are reused;
 native Linux setup preserves a previously installed macOS environment. Package
 installation is limited to explicit setup runs; read-only `--check` performs no
-installation, upload, archive mounting, or build.
+installation, upload, archive mounting, or build. During normal remote runs, the
+worker reports its `rbuild` version string (including the Git short commit hash
+on clean builds or a timestamp on dirty builds) in the `Prepare` handshake; when
+it differs from the client and `RBUILD_AUTO_UPDATE` is not disabled, the client
+automatically updates the remote `rbuild` binary atomically under a lock
+(preserving the launcher, `env.sh`, and cross-toolchain) and reconnects once.
 
 ## Project and input sync
 

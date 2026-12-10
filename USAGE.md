@@ -157,6 +157,7 @@ Options are parsed **only before `<program>` or `--`**; all flags after
 | `--local` | Run `<program>` directly on the local machine. Ignores `rbuild.toml` completely (not required, `[env.set]` not applied), produces no fallback notice, and preserves native terminal, signals, and exit status. |
 | `--remote` | Force remote execution even if `RBUILD_LOCAL` is set or the command has no built-in definition. Unsupported commands run remotely with project `[env]` settings and **no automatic artifact collection**. |
 | `RBUILD_LOCAL` | Set to `1`, `true`, `yes`, or `on` to default to local mode (`0`, `false`, `no`, `off`, empty, or unset keeps default behavior). |
+| `RBUILD_AUTO_UPDATE` | Enabled by default (`1`). On remote runs, if the remote worker's `rbuild --version` (version + Git short hash, or dirty timestamp) differs from the local client, `rbuild` automatically updates the remote `rbuild` binary atomically (preserving `env.sh`, Rust, and OSXCross) and reconnects. Set to `0` / `false` to skip automatic updates. |
 | `--` | End `rbuild` option parsing. Required if `<program>` starts with `-` or is literally named `setup` or `worker`. |
 
 ### Precedence

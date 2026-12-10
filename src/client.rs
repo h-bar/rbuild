@@ -89,17 +89,37 @@ pub fn run(argv: Vec<String>, mode: ExecutionMode) -> Result<i32> {
     }
 
     let mut worker = WorkerConnection::connect(&project)?;
-    let WorkerResponse::Prepared {
-        base,
-        root,
-        cache_root,
-    } = worker.request(&WorkerRequest::Prepare {
-        root: project.config.remote.root.clone(),
-        project: crate::locations::project_key(&project.root),
-    })?
-    else {
-        bail!("unexpected response while preparing remote workspace");
-    };
+    let (mut base, mut root, mut cache_root, remote_version, remote_target, remote_executable) =
+        prepare_worker(&mut worker, &project)?;
+
+    let auto_update =
+        crate::update::auto_update_enabled(env::var_os("RBUILD_AUTO_UPDATE").as_deref())?;
+    if auto_update && !crate::update::versions_match(remote_version.as_deref()) {
+        let _ = worker.request(&WorkerRequest::Cleanup { base, root });
+        let _ = worker.close();
+
+        crate::update::update_remote_worker(
+            &project,
+            remote_version.as_deref(),
+            remote_target.as_deref(),
+            remote_executable.as_deref(),
+        )?;
+
+        worker = WorkerConnection::connect(&project)?;
+        let (new_base, new_root, new_cache_root, new_version, _, _) =
+            prepare_worker(&mut worker, &project)?;
+        ensure!(
+            crate::update::versions_match(new_version.as_deref()),
+            "remote worker on {} still reports {:?} after update (expected {:?}); run 'rbuild setup' or set RBUILD_AUTO_UPDATE=0",
+            project.config.remote.host,
+            new_version,
+            crate::update::CLIENT_VERSION_STRING
+        );
+        base = new_base;
+        root = new_root;
+        cache_root = new_cache_root;
+    }
+
     project.config.remote.root = Some(root.clone());
     let mut request = prepare_invocation(&project, &cwd, &remote_argv, &environment, terminal)?;
     request.cache_root = Some(cache_root);
@@ -270,6 +290,33 @@ fn local_library_path(
         }
     }
     env::join_paths(paths).ok().map(|joined| (var_name, joined))
+}
+
+type PreparedWorker = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn prepare_worker(worker: &mut WorkerConnection, project: &Project) -> Result<PreparedWorker> {
+    let WorkerResponse::Prepared {
+        base,
+        root,
+        cache_root,
+        version,
+        target,
+        executable,
+    } = worker.request(&WorkerRequest::Prepare {
+        root: project.config.remote.root.clone(),
+        project: crate::locations::project_key(&project.root),
+    })?
+    else {
+        bail!("unexpected response while preparing remote workspace");
+    };
+    Ok((base, root, cache_root, version, target, executable))
 }
 
 struct WorkerConnection {

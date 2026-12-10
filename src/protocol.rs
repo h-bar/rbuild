@@ -117,6 +117,12 @@ pub enum WorkerResponse {
         base: String,
         root: String,
         cache_root: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        executable: Option<String>,
     },
     Cleaned,
     Finished {

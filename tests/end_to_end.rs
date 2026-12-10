@@ -1928,3 +1928,194 @@ mod tests {
     let local_stderr = String::from_utf8_lossy(&local_run.stderr);
     assert!(!local_stderr.contains("rbuild: warning:"), "{local_stderr}");
 }
+
+#[test]
+fn auto_updates_stale_remote_worker_preserving_launcher_and_respecting_opt_out() {
+    let fixture = Fixture::new();
+    let setup_prefix = fixture._temp.path().join("remote-setup");
+    let setup_bin = setup_prefix.join("bin");
+    let setup_cargo_bin = setup_prefix.join("cargo/bin");
+    fs::create_dir_all(&setup_bin).unwrap();
+    fs::create_dir_all(&setup_cargo_bin).unwrap();
+
+    let worker_bin = setup_bin.join("rbuild");
+    let launcher = fixture.bin.join("rbuild-launcher");
+    let env_sh = setup_prefix.join("env.sh");
+    let update_audit = fixture._temp.path().join("update-audit.txt");
+
+    // Simulate a `rbuild setup` layout: `env.sh` + `bin/rbuild` + bash launcher.
+    fs::write(
+        &env_sh,
+        format!(
+            "export PATH={}:\"$PATH\"\nexport RBUILD_TEST_UPDATE_AUDIT={}\n",
+            serde_json::to_string(setup_cargo_bin.to_str().unwrap()).unwrap(),
+            serde_json::to_string(update_audit.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+    executable(
+        &launcher,
+        &format!(
+            "#!/usr/bin/env bash\nset -e\nsource {}\nexec {} \"$@\"\n",
+            env_sh.display(),
+            worker_bin.display()
+        ),
+    );
+
+    // Fake older worker that predates the `version` field in `Prepared`.
+    let real_rbuild = env!("CARGO_BIN_EXE_rbuild");
+    let stale_worker_script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, struct, subprocess, sys, threading
+
+if sys.argv[1:] == ['--version']:
+    print('rbuild 0.0.1 (000000000000)')
+    sys.exit(0)
+
+# Proxy worker frames to the real binary, stripping version/executable/target from Prepared.
+proc = subprocess.Popen(
+    [{real_rbuild:?}, 'worker'],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+)
+
+def pump_stdin():
+    while True:
+        chunk = os.read(0, 4096)
+        if not chunk:
+            break
+        proc.stdin.write(chunk)
+        proc.stdin.flush()
+    proc.stdin.close()
+
+t = threading.Thread(target=pump_stdin, daemon=True)
+t.start()
+
+while True:
+    rhdr = proc.stdout.read(5)
+    if not rhdr:
+        break
+    rkind = rhdr[0]
+    rlen = struct.unpack('>I', rhdr[1:])[0]
+    rpayload = proc.stdout.read(rlen)
+    if rkind == 19:
+        msg = json.loads(rpayload)
+        if 'Prepared' in msg:
+            msg['Prepared'].pop('version', None)
+            msg['Prepared'].pop('executable', None)
+            msg['Prepared'].pop('target', None)
+            rpayload = json.dumps(msg).encode()
+            rhdr = bytes([rkind]) + struct.pack('>I', len(rpayload))
+    sys.stdout.buffer.write(rhdr + rpayload)
+    sys.stdout.buffer.flush()
+
+t.join(timeout=2)
+sys.exit(proc.wait())
+"#
+    );
+    executable(&worker_bin, &stale_worker_script);
+
+    // Fake remote `cargo` and `rustc` inside `$prefix/cargo/bin`:
+    // - `cargo build ... --bin rbuild ...` validates the streamed sources and installs the
+    //   real compiled rbuild binary into `$target_dir/$host/release/rbuild`.
+    // - Any other `cargo` invocation delegates to `fixture.bin/cargo` for the normal build.
+    let fixture_cargo = fixture.bin.join("cargo");
+    let host_target = env!("RBUILD_TARGET");
+    executable(
+        &setup_cargo_bin.join("rustc"),
+        &format!("#!/bin/sh\nprintf 'host: {host_target}\\n'\n"),
+    );
+    executable(
+        &setup_cargo_bin.join("cargo"),
+        &format!(
+            r#"#!/usr/bin/env python3
+import os, pathlib, shutil, sys
+
+args = sys.argv[1:]
+if '--bin' not in args or 'rbuild' not in args:
+    os.execv({fixture_cargo:?}, ['cargo'] + args)
+manifest = None
+target = None
+target_dir = None
+for i, arg in enumerate(args):
+    if arg == '--manifest-path':
+        manifest = pathlib.Path(args[i + 1])
+    elif arg == '--target':
+        target = args[i + 1]
+    elif arg == '--target-dir':
+        target_dir = pathlib.Path(args[i + 1])
+assert manifest and manifest.is_file(), f'missing streamed manifest: {{manifest}}'
+assert (manifest.parent / 'src/main.rs').is_file(), 'missing streamed src/main.rs'
+out = target_dir / target / 'release' / 'rbuild'
+out.parent.mkdir(parents=True, exist_ok=True)
+shutil.copy2({real_rbuild:?}, out)
+os.chmod(out, 0o755)
+with open(os.environ['RBUILD_TEST_UPDATE_AUDIT'], 'a') as f:
+    f.write(os.environ.get('RBUILD_BUILD_REV', '') + '\n')
+"#,
+            fixture_cargo = fixture_cargo.to_str().unwrap(),
+            real_rbuild = real_rbuild,
+        ),
+    );
+
+    // Point project's rbuild.toml to the launcher script.
+    let config_path = fixture.local.join("rbuild.toml");
+    let config = fs::read_to_string(&config_path).unwrap().replace(
+        &toml_string(&fixture.bin.join("rbuild runner ' literal")),
+        &toml_string(&launcher),
+    );
+    fs::write(&config_path, config).unwrap();
+
+    // With `RBUILD_AUTO_UPDATE=0`, stale worker is NOT updated.
+    let skipped = fixture
+        .command(&["cargo", "build"])
+        .env("RBUILD_AUTO_UPDATE", "0")
+        .output()
+        .unwrap();
+    success(&skipped);
+    assert!(
+        !update_audit.exists(),
+        "RBUILD_AUTO_UPDATE=0 must skip remote update"
+    );
+    assert!(
+        !String::from_utf8_lossy(&skipped.stderr).contains("updating remote worker"),
+        "{}",
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+
+    // Default run automatically updates `$prefix/bin/rbuild`, preserves the launcher,
+    // reconnects, and completes the build.
+    let updated = fixture.run(&["cargo", "build"]);
+    success(&updated);
+    let updated_stderr = String::from_utf8_lossy(&updated.stderr);
+    assert!(
+        updated_stderr.contains("rbuild: updating remote worker on test-host"),
+        "{updated_stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&update_audit).unwrap().lines().count(),
+        1,
+        "remote update should run once"
+    );
+    assert!(
+        fs::read_to_string(&launcher)
+            .unwrap()
+            .starts_with("#!/usr/bin/env bash"),
+        "launcher wrapper must remain intact"
+    );
+    assert!(fixture.target("debug/api").is_file());
+
+    // Subsequent run sees the matching version and skips updating.
+    let second = fixture.run(&["cargo", "build"]);
+    success(&second);
+    assert!(
+        !String::from_utf8_lossy(&second.stderr).contains("updating remote worker"),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&update_audit).unwrap().lines().count(),
+        1,
+        "subsequent run must not re-run remote update"
+    );
+}

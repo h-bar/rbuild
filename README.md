@@ -131,9 +131,13 @@ install -m 755 target/release/rbuild ~/.local/bin/rbuild
 Add `~/.local/bin` to the local shell's `PATH` to invoke `rbuild` directly. The
 client finds the default remote runner without requiring it on the remote `PATH`.
 Both executables are named `rbuild`. The client starts the Linux executable in its
-internal `worker` mode over SSH. Install the same rbuild version on both machines.
-Build for each machine's operating system and
-architecture; the Mac executable will not run on Linux.
+internal `worker` mode over SSH. On remote runs, `rbuild` compares its version
+(including the Git short commit hash on clean builds, or a timestamp on dirty
+builds) against the remote worker and automatically updates the remote `rbuild`
+binary in place when they differ (preserving the remote launcher, `env.sh`, Rust
+toolchain, and OSXCross SDK). Set `RBUILD_AUTO_UPDATE=0` to disable automatic
+remote updates. Build for each machine's operating system and architecture; the
+Mac executable will not run on Linux.
 
 Both machines need SSH and rsync. The remote machine also needs the tools and
 dependencies for the command being run. Normal rbuild invocations do not install
