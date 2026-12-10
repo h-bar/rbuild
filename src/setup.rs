@@ -548,7 +548,12 @@ fn load_remote_config(
             toml::from_str(&contents).with_context(|| format!("parse {}", path.display()))?;
         return Ok(Some(parsed.remote));
     }
-    match Project::discover(cwd) {
+    let user = crate::config::UserConfig::load().unwrap_or_default();
+    let options = crate::config::DiscoverOptions {
+        host: env::var("RBUILD_HOST").ok().filter(|v| !v.is_empty()),
+        root: None,
+    };
+    match Project::resolve(cwd, &options, &user) {
         Ok(project) => Ok(Some(project.config.remote)),
         Err(_) => Ok(None),
     }

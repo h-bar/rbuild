@@ -26,10 +26,45 @@ pub(crate) fn read_ignore(root: &Path) -> Result<Option<String>> {
     }
 }
 
-pub(crate) fn excluded_paths(root: &Path, contents: Option<&str>) -> Result<Vec<ExcludedPath>> {
-    let Some(contents) = contents else {
-        return Ok(Vec::new());
+pub(crate) fn effective_ignore(
+    root: &Path,
+    user_default_ignore: Option<&[String]>,
+) -> Result<Option<String>> {
+    if let Some(contents) = read_ignore(root)? {
+        return Ok(Some(contents));
+    }
+    match user_default_ignore {
+        Some([]) => Ok(None),
+        Some(patterns) => Ok(Some(patterns.join("\n"))),
+        None => Ok(Some(crate::config::DEFAULT_IGNORE_PATTERNS.join("\n"))),
+    }
+}
+
+pub(crate) fn is_path_excluded(root: &Path, target: &Path) -> Result<bool> {
+    let Ok(relative) = target.strip_prefix(root) else {
+        return Ok(false);
     };
+    if relative.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    let Some(contents) = read_ignore(root)? else {
+        return Ok(false);
+    };
+    let matcher = build_matcher(root, &contents)?;
+    if matcher.is_empty() {
+        return Ok(false);
+    }
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        if matcher.matched(&current, true).is_ignore() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn build_matcher(root: &Path, contents: &str) -> Result<ignore::gitignore::Gitignore> {
     let mut builder = GitignoreBuilder::new(root);
     let contents = contents.trim_start_matches('\u{feff}');
     for (line, pattern) in contents.lines().enumerate() {
@@ -37,7 +72,14 @@ pub(crate) fn excluded_paths(root: &Path, contents: Option<&str>) -> Result<Vec<
             .add_line(None, pattern)
             .with_context(|| format!(".rbuildignore line {}", line + 1))?;
     }
-    let matcher = builder.build().context("parse .rbuildignore")?;
+    builder.build().context("parse .rbuildignore")
+}
+
+pub(crate) fn excluded_paths(root: &Path, contents: Option<&str>) -> Result<Vec<ExcludedPath>> {
+    let Some(contents) = contents else {
+        return Ok(Vec::new());
+    };
+    let matcher = build_matcher(root, contents)?;
     if matcher.is_empty() {
         return Ok(Vec::new());
     }

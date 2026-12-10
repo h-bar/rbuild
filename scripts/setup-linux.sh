@@ -85,6 +85,9 @@ write_environment() {
         printf 'export PATH=%q:"$PATH"\n' "$prefix/cargo/bin"
         printf 'export RUSTUP_HOME=%q\n' "$prefix/rustup"
         default_env RUSTUP_TOOLCHAIN "$toolchain"
+        if command -v git >/dev/null 2>&1 && git config --get-regexp '^credential\..*helper$' >/dev/null 2>&1; then
+            default_env CARGO_NET_GIT_FETCH_WITH_CLI true
+        fi
         # Keep a previously configured macOS toolchain when bootstrapping native
         # Linux support again. The SDK settings live separately from Rust setup.
         printf 'if [[ -f %q ]]; then source %q; fi\n' "$prefix/macos-env.sh" "$prefix/macos-env.sh"

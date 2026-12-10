@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 const BUILTIN_DEFINITIONS: &str = include_str!("../definitions/commands.toml");
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Environment {
     pub forward: Vec<String>,

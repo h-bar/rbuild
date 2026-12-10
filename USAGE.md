@@ -69,9 +69,11 @@ worker support on that machine (without macOS SDK/OSXCross).
 
 ---
 
-## 2. Configure a project
+## 2. Configure a project (or user-wide defaults)
 
-Create `rbuild.toml` at your project root. Only `remote.host` is required:
+Create `rbuild.toml` at your project root (or set user-wide defaults in
+`~/.config/rbuild/config.toml` so `rbuild` works in any checkout without needing
+a per-project `rbuild.toml`). Only `remote.host` is required:
 
 ```toml
 [remote]
@@ -93,8 +95,24 @@ RUST_BACKTRACE = "1"
 # CARGO_TARGET_DIR = "target/ubuntu-dev"
 ```
 
-Create `.rbuildignore` at your project root (Git ignore syntax) to avoid
-uploading local VCS metadata, dependencies, and build outputs:
+In `~/.config/rbuild/config.toml` (or `$XDG_CONFIG_HOME/rbuild/config.toml`), you
+can also configure default ignores and local host aliases:
+
+```toml
+[remote]
+host = "ubuntu-dev"
+
+[sync]
+# Used when a project root has no .rbuildignore (defaults shown):
+default_ignore = [".git", "target/", "node_modules/", ".DS_Store"]
+
+[local]
+# SSH host names that identify THIS machine (auto-runs locally instead of SSHing to itself):
+hosts = ["ubuntu-dev"]
+```
+
+Create `.rbuildignore` at your project root (Git ignore syntax) when you need
+project-specific exclusions:
 
 ```gitignore
 .git
@@ -103,9 +121,12 @@ node_modules/
 dist/
 ```
 
-> **Important:** `.gitignore` and Git tracking status do **not** affect uploads.
-> Only `.rbuildignore` controls what is excluded. Without `.rbuildignore`, every
-> file under the project root is uploaded on each build.
+> **Note:** `.gitignore` and Git tracking status do **not** affect uploads. When
+> `.rbuildignore` is absent, `rbuild` applies safe defaults (`.git`, `target/`,
+> `node_modules/`, `.DS_Store`, or `[sync] default_ignore` from your user
+> config). If you run inside a nested checkout located under an ancestor's
+> `.rbuildignore`d directory (like `target/daemon-src/my-repo`), `rbuild`
+> automatically detaches from the ancestor `rbuild.toml` (or pass `--root .`).
 
 ---
 
@@ -116,8 +137,8 @@ retrieved run remotely by default:
 
 | Command | Aliases / forms | Collected artifacts |
 | --- | --- | --- |
-| `cargo build` | `cargo b`, `+toolchain`, `-C`, `--release` / `-r`, `--profile`, `--target`, `--target-dir`, `-m` / `--manifest-path` | `target/<target>/<profile>/*`, `Cargo.lock` |
-| `cargo run` | `cargo r`, `--bin`, `--example`, `-p` / `--package`, `--release` / `-r`, `--profile`, `[-- args...]` | Compiles remotely for the local client platform, collects `target/<target>/<profile>/*` and `Cargo.lock`, then executes the built binary **locally** |
+| `cargo build` | `cargo b`, `+toolchain`, `-C`, `--release` / `-r`, `--profile`, `--target`, `--target-dir`, `-m` / `--manifest-path` | `target/<profile>/*` (default client target) or `target/<triple>/<profile>/*` (explicit target), `Cargo.lock` |
+| `cargo run` | `cargo r`, `--bin`, `--example`, `-p` / `--package`, `--release` / `-r`, `--profile`, `[-- args...]` | Compiles remotely for the local client platform, collects `target/<profile>/*` (or `target/<triple>/<profile>/*` for explicit target) and `Cargo.lock`, then executes the built binary **locally** |
 | `pnpm` build scripts | `pnpm <script>`, `pnpm run <script>`, `pnpm run-script <script>` (with `-r`, `-C`/`--dir`, `--filter`/`-F`) where `<script>` is `build`, `build:*`, `*:build`, `compile`, `compile:*`, `bundle`, or `bundle:*` | Conventional outputs (`dist`, `build`, `lib`, `out`, `.next`, `.nuxt`, `.output`, `coverage`, `*.tgz`), `package.json` declared outputs (`files`, `main`, `module`, `types`, `typings`, `bin`, `exports`), package manifests, workspace & lockfiles |
 | `pnpm pack` | Supports `--pack-destination` and `--out` | Produced `*.tgz` archive(s) and package manifests/lockfiles |
 | `pnpm deploy` | `pnpm deploy <dir>` | Full deploy directory (including portable `node_modules`) and manifests/lockfiles |
@@ -155,18 +176,20 @@ Options are parsed **only before `<program>` or `--`**; all flags after
 | Flag / env var | Behavior |
 | --- | --- |
 | `--local` | Run `<program>` directly on the local machine. Ignores `rbuild.toml` completely (not required, `[env.set]` not applied), produces no fallback notice, and preserves native terminal, signals, and exit status. |
-| `--remote` | Force remote execution even if `RBUILD_LOCAL` is set or the command has no built-in definition. Unsupported commands run remotely with project `[env]` settings and **no automatic artifact collection**. |
-| `RBUILD_LOCAL` | Set to `1`, `true`, `yes`, or `on` to default to local mode (`0`, `false`, `no`, `off`, empty, or unset keeps default behavior). |
+| `--remote` | Force remote execution even if `RBUILD_LOCAL`, CI detection, self-host detection, or unsupported-command fallback would run locally. Unsupported commands run remotely with project `[env]` settings and **no automatic artifact collection**. |
+| `--host <HOST>` | Override the remote SSH host (also configurable via `RBUILD_HOST`). |
+| `--root <DIR>` | Use `<DIR>` as the local project sync root without walking above it (also configurable via `RBUILD_ROOT`). |
+| `RBUILD_LOCAL` | Set to `1`, `true`, `yes`, or `on` to default to local mode, or `0`, `false`, `no`, `off` to override CI and self-host auto-local behavior. |
 | `RBUILD_AUTO_UPDATE` | Enabled by default (`1`). On remote runs, if the remote worker's `rbuild --version` (version + Git short hash, or dirty timestamp) differs from the local client, `rbuild` automatically updates the remote `rbuild` binary atomically (preserving `env.sh`, Rust, and OSXCross) and reconnects. Set to `0` / `false` to skip automatic updates. |
 | `--` | End `rbuild` option parsing. Required if `<program>` starts with `-` or is literally named `setup` or `worker`. |
 
 ### Precedence
 
-1. Explicit CLI flag (`--local` or `--remote`) — always wins over `RBUILD_LOCAL`
-   and built-in command matching.
-2. `RBUILD_LOCAL` environment variable.
-3. Built-in command support (supported → remote; unsupported → local with
-   `stderr` notice).
+1. Explicit CLI flag (`--local` or `--remote`) — always wins over env vars, CI/self-host detection, and built-in command matching.
+2. `RBUILD_LOCAL` environment variable (`1`/`true` → local; `0`/`false` → bypasses CI and self-host auto-local).
+3. Built-in command support (unsupported → local with `stderr` notice).
+4. CI environment (`CI=true`/`1` or `GITHUB_ACTIONS=true`/`1`) → local with `stderr` notice.
+5. Self-host detection (`remote.host` matches this machine's hostname or `[local] hosts` in `~/.config/rbuild/config.toml`) → local with `stderr` notice; otherwise remote (SSH errors always fail loudly).
 
 Examples:
 
@@ -174,10 +197,15 @@ Examples:
 # Offline or debugging locally (ignores rbuild.toml)
 rbuild --local cargo build
 
+# Build inside a freshly cloned or nested checkout without rbuild.toml
+rbuild --root . --host ubuntu-dev cargo build --release
+# Or with ~/.config/rbuild/config.toml configured:
+CARGO="rbuild --root . cargo" ./scripts/build-daemons.sh
+
 # Toggle local mode for a whole shell session or script
 RBUILD_LOCAL=1 cargo-wrapper-script.sh
 
-# Force remote even when RBUILD_LOCAL=1 is exported
+# Force remote even when RBUILD_LOCAL=1 or CI=true is exported
 RBUILD_LOCAL=1 rbuild --remote cargo build
 
 # Force an unsupported command onto the remote host (no artifact collection)
@@ -220,11 +248,20 @@ cd crates/api && rbuild cargo build
 rbuild cargo -C crates/api build
 ```
 
-- **Target default:** `rbuild cargo build` and `rbuild cargo run` automatically
-  target your local client's platform (e.g. `aarch64-apple-darwin` on Apple
-  Silicon) unless you specify `--target`, `--config build.target=...`,
-  `CARGO_BUILD_TARGET`, or a Cargo config file. (`cargo run` rejects foreign
-  targets that cannot execute on your local machine.)
+- **Target default & output layout:** `rbuild cargo build` and `rbuild cargo run`
+  automatically target your local client's platform (e.g. `aarch64-apple-darwin`
+  on Apple Silicon) unless you specify `--target`, `--config build.target=...`,
+  `CARGO_BUILD_TARGET`, or a Cargo config file. When `rbuild` injects this
+  default target, outputs are collected directly into `target/debug/` or
+  `target/release/` to match local Cargo; explicit targets preserve
+  `target/<triple>/<profile>/`. (`cargo run` rejects foreign targets that cannot
+  execute on your local machine.)
+- **Forwarded Cargo environment:** `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
+  `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_TARGET`,
+  `CARGO_NET_GIT_FETCH_WITH_CLI`, `CARGO_NET_OFFLINE`, `RUST_BACKTRACE`,
+  `RUST_LOG`, and `CARGO_TERM_COLOR` are forwarded by default, and `rbuild setup`
+  sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` automatically when the remote host
+  has a Git credential helper (such as `gh`).
 - **Caching:** Remote `CARGO_HOME` and a per-project `CARGO_BUILD_BUILD_DIR`
   cache compiled dependencies across invocations while keeping each build's
   final `target/` directory isolated.

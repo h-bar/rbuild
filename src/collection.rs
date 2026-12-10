@@ -10,12 +10,24 @@ use crate::paths::{canonicalize, path_string, require_within, validate_collected
 use crate::protocol::RunRequest;
 
 pub fn collect(request: &RunRequest) -> Result<Vec<String>> {
-    collect_with_environment(request, |name| std::env::var_os(name))
+    collect_with_flatten(request, false)
+}
+
+pub fn collect_with_flatten(
+    request: &RunRequest,
+    flatten_cargo_default_target: bool,
+) -> Result<Vec<String>> {
+    collect_with_environment(
+        request,
+        |name| std::env::var_os(name),
+        flatten_cargo_default_target,
+    )
 }
 
 fn collect_with_environment(
     request: &RunRequest,
     inherited: impl Fn(&str) -> Option<OsString>,
+    flatten_cargo_default_target: bool,
 ) -> Result<Vec<String>> {
     let Some(definition) = definitions::find(&request.argv) else {
         return Ok(Vec::new());
@@ -44,7 +56,14 @@ fn collect_with_environment(
         .cargo
         .as_ref()
         .map(|definition| {
-            crate::cargo::layout(&root, &cwd, &request.argv, &environment, definition)
+            crate::cargo::layout(
+                &root,
+                &cwd,
+                &request.argv,
+                &environment,
+                definition,
+                flatten_cargo_default_target,
+            )
         })
         .transpose()?;
     let mut files = BTreeSet::new();
@@ -172,7 +191,7 @@ mod tests {
             (&["cargo", "build", "--bin", "api", "-r"][..], &release),
         ] {
             assert_eq!(
-                collect_with_environment(&request(&root, &cwd, args), |_| None).unwrap(),
+                collect_with_environment(&request(&root, &cwd, args), |_| None, false).unwrap(),
                 *expected
             );
         }
@@ -183,7 +202,8 @@ mod tests {
                     &root,
                     &["cargo", "-C", "workspace/crates/api", "build"]
                 ),
-                |_| None
+                |_| None,
+                false,
             )
             .unwrap(),
             debug
@@ -227,9 +247,11 @@ mod tests {
             ],
         );
 
-        let files = collect_with_environment(&request, |name| {
-            (name == "CARGO_TARGET_DIR").then(|| "different-dir".into())
-        })
+        let files = collect_with_environment(
+            &request,
+            |name| (name == "CARGO_TARGET_DIR").then(|| "different-dir".into()),
+            false,
+        )
         .unwrap();
         assert_eq!(
             files,
@@ -262,7 +284,7 @@ mod tests {
         );
         let mut request = request(root, &cwd, &["cargo", "build", "--profile=dev"]);
 
-        let files = collect_with_environment(&request, |_| None).unwrap();
+        let files = collect_with_environment(&request, |_| None, false).unwrap();
         assert_eq!(
             files,
             [
@@ -274,9 +296,11 @@ mod tests {
         request
             .env
             .insert("CARGO_TARGET_DIR".to_owned(), "env-dir".to_owned());
-        let files = collect_with_environment(&request, |name| {
-            (name == "CARGO_TARGET_DIR").then(|| "different-dir".into())
-        })
+        let files = collect_with_environment(
+            &request,
+            |name| (name == "CARGO_TARGET_DIR").then(|| "different-dir".into()),
+            false,
+        )
         .unwrap();
         assert_eq!(
             files,
@@ -294,7 +318,7 @@ mod tests {
         write(&root, "Cargo.toml", "[package]\nname='api'");
         write(&root, "target/debug/api", "binary");
         let mut request = request(&root, &root, &["cargo", "build"]);
-        let missing = collect_with_environment(&request, |_| None).unwrap_err();
+        let missing = collect_with_environment(&request, |_| None, false).unwrap_err();
         assert!(missing.to_string().contains("Cargo.lock"));
 
         write(temp.path(), "elsewhere/debug/api", "external binary");
@@ -302,7 +326,7 @@ mod tests {
         request
             .env
             .insert("CARGO_TARGET_DIR".to_owned(), "external-target".to_owned());
-        let external = collect_with_environment(&request, |_| None).unwrap_err();
+        let external = collect_with_environment(&request, |_| None, false).unwrap_err();
         assert!(external.to_string().contains("outside the project root"));
     }
 
@@ -317,7 +341,7 @@ mod tests {
         ] {
             let request = request(Path::new("/absent"), Path::new("/absent"), argv);
             assert!(
-                collect_with_environment(&request, |_| None)
+                collect_with_environment(&request, |_| None, false)
                     .unwrap()
                     .is_empty()
             );
@@ -334,7 +358,7 @@ mod tests {
         write(root, "target/host-tuple/debug/api", "old output");
         let with_target = request(root, root, &["cargo", "build", "--target=host-tuple"]);
         assert!(
-            collect_with_environment(&with_target, |_| None)
+            collect_with_environment(&with_target, |_| None, false)
                 .unwrap_err()
                 .to_string()
                 .contains("explicit target triple")
@@ -342,7 +366,7 @@ mod tests {
         write(root, ".cargo/config.toml", "include=['alternate.toml']");
         let plain = request(root, root, &["cargo", "build"]);
         assert!(
-            collect_with_environment(&plain, |_| None)
+            collect_with_environment(&plain, |_| None, false)
                 .unwrap_err()
                 .to_string()
                 .contains("include overlays")

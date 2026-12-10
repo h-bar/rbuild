@@ -1,13 +1,14 @@
 use std::io::{self, Write};
+use std::path::PathBuf;
 
-use rbuild::client::ExecutionMode;
+use rbuild::client::{ClientOptions, ExecutionMode};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Worker,
     Setup(Vec<String>),
     Run {
-        mode: ExecutionMode,
+        options: ClientOptions,
         argv: Vec<String>,
     },
     Help(i32),
@@ -30,7 +31,7 @@ fn main() {
     let code = match parse_cli(&args) {
         Ok(Action::Worker) => exit_code(rbuild::worker::run().map(|()| 0)),
         Ok(Action::Setup(rest)) => exit_code(rbuild::setup::run(&rest)),
-        Ok(Action::Run { mode, argv }) => exit_code(rbuild::client::run(argv, mode)),
+        Ok(Action::Run { options, argv }) => exit_code(rbuild::client::run(argv, options)),
         Ok(Action::Help(code)) => {
             print_help();
             code
@@ -61,6 +62,9 @@ fn exit_code(result: anyhow::Result<i32>) -> i32 {
 
 fn parse_cli(args: &[String]) -> Result<Action, String> {
     let mut mode: Option<ExecutionMode> = None;
+    let mut host: Option<String> = None;
+    let mut root: Option<PathBuf> = None;
+    let mut saw_option = false;
     let mut saw_separator = false;
     let mut index = 0;
 
@@ -77,6 +81,7 @@ fn parse_cli(args: &[String]) -> Result<Action, String> {
                     return Err("--local and --remote cannot be used together".to_owned());
                 }
                 mode = Some(ExecutionMode::Local);
+                saw_option = true;
                 index += 1;
             }
             "--remote" => {
@@ -84,10 +89,47 @@ fn parse_cli(args: &[String]) -> Result<Action, String> {
                     return Err("--local and --remote cannot be used together".to_owned());
                 }
                 mode = Some(ExecutionMode::Remote);
+                saw_option = true;
                 index += 1;
+            }
+            "--host" => {
+                let value = args
+                    .get(index + 1)
+                    .filter(|next| *next != "--")
+                    .ok_or_else(|| "--host requires a value".to_owned())?;
+                host = Some(value.clone());
+                saw_option = true;
+                index += 2;
+            }
+            "--root" => {
+                let value = args
+                    .get(index + 1)
+                    .filter(|next| *next != "--")
+                    .ok_or_else(|| "--root requires a value".to_owned())?;
+                root = Some(PathBuf::from(value));
+                saw_option = true;
+                index += 2;
             }
             "--help" | "-h" => return Ok(Action::Help(0)),
             "--version" | "-V" => return Ok(Action::Version),
+            flag if flag.starts_with("--host=") => {
+                let value = &flag["--host=".len()..];
+                if value.is_empty() {
+                    return Err("--host requires a nonempty value".to_owned());
+                }
+                host = Some(value.to_owned());
+                saw_option = true;
+                index += 1;
+            }
+            flag if flag.starts_with("--root=") => {
+                let value = &flag["--root=".len()..];
+                if value.is_empty() {
+                    return Err("--root requires a nonempty value".to_owned());
+                }
+                root = Some(PathBuf::from(value));
+                saw_option = true;
+                index += 1;
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!(
                     "unknown option {flag:?} (use '--' before a program name starting with '-')"
@@ -99,23 +141,18 @@ fn parse_cli(args: &[String]) -> Result<Action, String> {
 
     let rest = &args[index..];
     if rest.is_empty() {
-        if mode.is_none() {
+        if !saw_option {
             return Ok(Action::Help(2));
         }
         return Err("missing command".to_owned());
     }
 
     if !saw_separator {
-        if let Some(selected) = mode {
-            let flag = match selected {
-                ExecutionMode::Local => "--local",
-                ExecutionMode::Remote => "--remote",
-                ExecutionMode::Auto => unreachable!(),
-            };
+        if saw_option {
             if rest[0] == "setup" || (rest.len() == 1 && rest[0] == "worker") {
                 return Err(format!(
-                    "{flag} cannot be used with the '{}' subcommand (use '-- {}' to run a program named '{}')",
-                    rest[0], rest[0], rest[0]
+                    "client options cannot be placed before the '{}' subcommand (use 'rbuild {} ...' or '-- {}' to run a program named '{}')",
+                    rest[0], rest[0], rest[0], rest[0]
                 ));
             }
         } else {
@@ -129,15 +166,19 @@ fn parse_cli(args: &[String]) -> Result<Action, String> {
     }
 
     Ok(Action::Run {
-        mode: mode.unwrap_or(ExecutionMode::Auto),
+        options: ClientOptions {
+            mode: mode.unwrap_or(ExecutionMode::Auto),
+            host,
+            root,
+        },
         argv: rest.to_vec(),
     })
 }
 
 fn print_help() {
     println!(
-        "rbuild {}\n\nUsage:\n  rbuild [options] <program> [arguments...]\n  rbuild [options] -- <program> [arguments...]\n  rbuild setup [options]\n\nSync the project and configured environment, execute supported build commands\nremotely, then collect the tool-defined outputs after success. Unsupported\ncommands run locally with a notice unless --remote is passed.\n\nOptions:\n  --local       Run the command locally, ignoring rbuild.toml (or set RBUILD_LOCAL=1)\n  --remote      Force remote execution, overriding RBUILD_LOCAL and local fallback\n  -h, --help    Print this help message\n  -V, --version Print version information\n\nProject configuration: rbuild.toml\nInput exclusions: .rbuildignore\n\nSubcommands:\n  setup     Provision a remote Linux worker (and macOS cross-toolchain from macOS)\n  worker    Internal remote runner",
-        env!("CARGO_PKG_VERSION")
+        "{}\n\nUsage:\n  rbuild [options] <program> [arguments...]\n  rbuild [options] -- <program> [arguments...]\n  rbuild setup [options]\n\nSync the project and configured environment, execute supported build commands\nremotely, then collect the tool-defined outputs after success. Unsupported\ncommands run locally with a notice unless --remote is passed.\n\nOptions:\n  --local         Run the command locally, ignoring rbuild.toml (or set RBUILD_LOCAL=1)\n  --remote        Force remote execution, overriding RBUILD_LOCAL, CI/self-host, and fallback\n  --host <HOST>   Override the remote SSH host (or set RBUILD_HOST)\n  --root <DIR>    Use DIR as the local project sync root without walking above it (or RBUILD_ROOT)\n  -h, --help      Print this help message\n  -V, --version   Print version information\n\nProject configuration: rbuild.toml (user defaults: ~/.config/rbuild/config.toml)\nInput exclusions: .rbuildignore (defaults: .git, target/, node_modules/, .DS_Store)\n\nSubcommands:\n  setup     Provision a remote Linux worker (and macOS cross-toolchain from macOS)\n  worker    Internal remote runner",
+        env!("RBUILD_VERSION_STRING")
     );
 }
 
@@ -165,60 +206,91 @@ mod tests {
         assert_eq!(
             parse_cli(&args(&["--", "setup", "--flag"])),
             Ok(Action::Run {
-                mode: ExecutionMode::Auto,
+                options: ClientOptions::default(),
                 argv: args(&["setup", "--flag"]),
             })
         );
         assert_eq!(
             parse_cli(&args(&["--", "worker"])),
             Ok(Action::Run {
-                mode: ExecutionMode::Auto,
+                options: ClientOptions::default(),
                 argv: args(&["worker"]),
             })
         );
     }
 
     #[test]
-    fn parses_execution_mode_flags_only_before_program() {
+    fn parses_execution_mode_host_and_root_flags_only_before_program() {
         assert_eq!(
             parse_cli(&args(&["--local", "cargo", "build"])),
             Ok(Action::Run {
-                mode: ExecutionMode::Local,
+                options: ClientOptions {
+                    mode: ExecutionMode::Local,
+                    ..ClientOptions::default()
+                },
                 argv: args(&["cargo", "build"]),
             })
         );
         assert_eq!(
             parse_cli(&args(&["--remote", "git", "status"])),
             Ok(Action::Run {
-                mode: ExecutionMode::Remote,
+                options: ClientOptions {
+                    mode: ExecutionMode::Remote,
+                    ..ClientOptions::default()
+                },
                 argv: args(&["git", "status"]),
+            })
+        );
+        assert_eq!(
+            parse_cli(&args(&[
+                "--host",
+                "ubuntu-dev",
+                "--root=.",
+                "cargo",
+                "build",
+                "--host",
+                "app-arg",
+            ])),
+            Ok(Action::Run {
+                options: ClientOptions {
+                    mode: ExecutionMode::Auto,
+                    host: Some("ubuntu-dev".to_owned()),
+                    root: Some(PathBuf::from(".")),
+                },
+                argv: args(&["cargo", "build", "--host", "app-arg"]),
             })
         );
         assert_eq!(
             parse_cli(&args(&["--local", "--", "setup", "--flag"])),
             Ok(Action::Run {
-                mode: ExecutionMode::Local,
+                options: ClientOptions {
+                    mode: ExecutionMode::Local,
+                    ..ClientOptions::default()
+                },
                 argv: args(&["setup", "--flag"]),
             })
         );
         assert_eq!(
             parse_cli(&args(&["--remote", "--", "-weird-cmd"])),
             Ok(Action::Run {
-                mode: ExecutionMode::Remote,
+                options: ClientOptions {
+                    mode: ExecutionMode::Remote,
+                    ..ClientOptions::default()
+                },
                 argv: args(&["-weird-cmd"]),
             })
         );
         assert_eq!(
             parse_cli(&args(&["cargo", "build", "--local", "--remote"])),
             Ok(Action::Run {
-                mode: ExecutionMode::Auto,
+                options: ClientOptions::default(),
                 argv: args(&["cargo", "build", "--local", "--remote"]),
             })
         );
         assert_eq!(
             parse_cli(&args(&["--", "--local", "foo"])),
             Ok(Action::Run {
-                mode: ExecutionMode::Auto,
+                options: ClientOptions::default(),
                 argv: args(&["--local", "foo"]),
             })
         );
@@ -231,7 +303,13 @@ mod tests {
         assert!(parse_cli(&args(&["--local"])).is_err());
         assert!(parse_cli(&args(&["--local", "--"])).is_err());
         assert!(parse_cli(&args(&["--remote"])).is_err());
+        assert!(parse_cli(&args(&["--host"])).is_err());
+        assert!(parse_cli(&args(&["--host="])).is_err());
+        assert!(parse_cli(&args(&["--host", "--", "cargo"])).is_err());
+        assert!(parse_cli(&args(&["--root"])).is_err());
+        assert!(parse_cli(&args(&["--root="])).is_err());
         assert!(parse_cli(&args(&["--local", "setup"])).is_err());
+        assert!(parse_cli(&args(&["--host", "ubuntu-dev", "setup"])).is_err());
         assert!(parse_cli(&args(&["--remote", "worker"])).is_err());
         assert!(parse_cli(&args(&["--unknown", "cargo", "build"])).is_err());
     }

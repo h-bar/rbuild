@@ -95,11 +95,11 @@ enum StdoutMode {
 
 fn execute(request: &RunRequest, input: &mut File, output: &mut impl Write) -> WorkerResponse {
     let mut request = request.clone();
-    let defaults = match crate::cache::prepare(&request) {
-        Ok(defaults) => defaults,
+    let prepared = match crate::cache::prepare(&request) {
+        Ok(prepared) => prepared,
         Err(error) => return error_response("execution", error),
     };
-    for (name, value) in defaults {
+    for (name, value) in prepared.env {
         request.env.entry(name).or_insert(value);
     }
     let (exec_argv, stdout_mode) = match &request.cargo_run {
@@ -127,11 +127,7 @@ fn execute(request: &RunRequest, input: &mut File, output: &mut impl Write) -> W
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
     let (files, run_artifact) = if status.success() {
-        let files = match crate::collection::collect(&request) {
-            Ok(files) => files,
-            Err(error) => return error_response("collection", error),
-        };
-        let artifact = match &request.cargo_run {
+        let mut artifact = match &request.cargo_run {
             Some(run_options) => {
                 match crate::cargo::resolve_run_artifact(&request, run_options, &captured_stdout) {
                     Ok(artifact) => Some(artifact),
@@ -139,6 +135,20 @@ fn execute(request: &RunRequest, input: &mut File, output: &mut impl Write) -> W
                 }
             }
             None => None,
+        };
+        if prepared.flatten_cargo_default_target
+            && !crate::cargo::is_no_op_invocation(&request.argv)
+            && let Err(error) =
+                crate::cargo::flatten_default_target_output(&request, artifact.as_mut())
+        {
+            return error_response("collection", error);
+        }
+        let files = match crate::collection::collect_with_flatten(
+            &request,
+            prepared.flatten_cargo_default_target,
+        ) {
+            Ok(files) => files,
+            Err(error) => return error_response("collection", error),
         };
         (files, artifact)
     } else {

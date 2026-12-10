@@ -3,7 +3,18 @@ cache = "cargo"
 path_args = ["-C", "--manifest-path", "-m", "--target-dir"]
 
 [commands."cargo build".env]
-forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"]
+forward = [
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_TARGET",
+    "CARGO_NET_GIT_FETCH_WITH_CLI",
+    "CARGO_NET_OFFLINE",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "CARGO_TERM_COLOR",
+]
 paths = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
 set = {}
 
@@ -31,7 +42,18 @@ cache = "cargo"
 path_args = ["-C", "--manifest-path", "-m", "--target-dir"]
 
 [commands."cargo run".env]
-forward = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"]
+forward = [
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_TARGET",
+    "CARGO_NET_GIT_FETCH_WITH_CLI",
+    "CARGO_NET_OFFLINE",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "CARGO_TERM_COLOR",
+]
 paths = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
 set = {}
 

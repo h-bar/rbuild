@@ -261,12 +261,18 @@ fn classify_message_format(value: &str) -> CargoMessageFormat {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreparedEnv {
+    pub env: BTreeMap<String, String>,
+    pub flatten_cargo_default_target: bool,
+}
+
 pub(crate) fn prepare(
     request: &RunRequest,
     inherited: impl Fn(&str) -> Option<OsString>,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<PreparedEnv> {
     if is_no_op_invocation(&request.argv) {
-        return Ok(BTreeMap::new());
+        return Ok(PreparedEnv::default());
     }
     let root = canonicalize(Path::new(&request.root))?;
     let cwd = canonicalize(Path::new(&request.cwd))?;
@@ -294,6 +300,7 @@ pub(crate) fn prepare(
     require_within(&resolve_output(&target)?, &root)
         .context("Cargo target directory must be inside this invocation's workspace; use a relative target directory")?;
     let mut defaults = BTreeMap::new();
+    let mut injected_default_target = false;
     // Resolve this on the worker, after sync, so both project and remote Cargo
     // configuration can override the client's platform without rewriting argv.
     if options.targets.is_empty()
@@ -303,6 +310,7 @@ pub(crate) fn prepare(
         && let Some(target) = &request.client_target
     {
         defaults.insert("CARGO_BUILD_TARGET".into(), target.clone());
+        injected_default_target = true;
     }
     if request.cargo_run.is_some()
         && let Some(client_target) = &request.client_target
@@ -327,7 +335,10 @@ pub(crate) fn prepare(
         || file.build_dir.is_some()
         || cli.build_dir.is_some()
     {
-        return Ok(defaults);
+        return Ok(PreparedEnv {
+            env: defaults,
+            flatten_cargo_default_target: injected_default_target,
+        });
     }
     if let Some(root) = &request.cache_root {
         defaults.insert(
@@ -335,7 +346,10 @@ pub(crate) fn prepare(
             path_string(&Path::new(root).join("cargo-build"))?,
         );
     }
-    Ok(defaults)
+    Ok(PreparedEnv {
+        env: defaults,
+        flatten_cargo_default_target: injected_default_target,
+    })
 }
 
 pub(crate) struct Layout {
@@ -407,6 +421,7 @@ pub(crate) fn layout(
     argv: &[String],
     environment: &impl Fn(&str) -> Option<OsString>,
     definition: &CargoDefinition,
+    flatten_default_target: bool,
 ) -> Result<Layout> {
     let options = CargoOptions::parse(argv, &definition.release_flags);
     let effective_cwd = effective_working_directory(root, cwd, options.chdir)?;
@@ -427,19 +442,124 @@ pub(crate) fn layout(
 
     let profile = Path::new(options.profile_dir(definition));
     single_component(profile)?;
-    let targets = resolved_targets(&options, &cli_config, &file_config, environment)?;
-    let outputs = if targets.is_empty() {
+    let outputs = if flatten_default_target {
         vec![target_dir.join(profile)]
     } else {
-        targets
-            .iter()
-            .map(|target| {
-                let target = target_component(target)?;
-                Ok(target_dir.join(target).join(profile))
-            })
-            .collect::<Result<_>>()?
+        let targets = resolved_targets(&options, &cli_config, &file_config, environment)?;
+        if targets.is_empty() {
+            vec![target_dir.join(profile)]
+        } else {
+            targets
+                .iter()
+                .map(|target| {
+                    let target = target_component(target)?;
+                    Ok(target_dir.join(target).join(profile))
+                })
+                .collect::<Result<_>>()?
+        }
     };
     Ok(Layout { workspace, outputs })
+}
+
+/// Move `<target_dir>/<client_target>/<profile>` to `<target_dir>/<profile>` inside the
+/// disposable remote workspace so default client-target builds match local Cargo's layout.
+pub(crate) fn flatten_default_target_output(
+    request: &RunRequest,
+    run_artifact: Option<&mut RunArtifact>,
+) -> Result<()> {
+    let Some(definition) =
+        crate::definitions::find(&request.argv).and_then(|def| def.cargo.as_ref())
+    else {
+        return Ok(());
+    };
+    let root = canonicalize(Path::new(&request.root))?;
+    let cwd = canonicalize(Path::new(&request.cwd))?;
+    let environment = |name: &str| {
+        request
+            .env
+            .get(name)
+            .map(OsString::from)
+            .or_else(|| std::env::var_os(name))
+    };
+    let options = CargoOptions::parse(&request.argv, &definition.release_flags);
+    let effective_cwd = effective_working_directory(&root, &cwd, options.chdir)?;
+    let workspace = workspace_root(&root, &effective_cwd, options.manifest_path)?;
+    let file_config = project_cargo_config(&effective_cwd, &environment)?;
+    let cli_config = cli_cargo_config(&effective_cwd, &options.config)?;
+    let target_dir = target_directory(
+        &effective_cwd,
+        &workspace,
+        &options,
+        &environment,
+        &file_config,
+        &cli_config,
+        &definition.target_dir,
+    );
+    let target_dir = canonicalize(&target_dir)?;
+    require_within(&target_dir, &root)?;
+
+    let profile = Path::new(options.profile_dir(definition));
+    single_component(profile)?;
+    let targets = resolved_targets(&options, &cli_config, &file_config, &environment)?;
+    let [target] = targets.as_slice() else {
+        return Ok(());
+    };
+    let target = target_component(target)?;
+    let src = target_dir.join(target).join(profile);
+    let dst = target_dir.join(profile);
+    if !src.is_dir() || src == dst {
+        return Ok(());
+    }
+    let canonical_src = canonicalize(&src)?;
+    require_within(&canonical_src, &root)?;
+
+    // In cross-builds, Cargo may also create host build-script/proc-macro directories at
+    // `<target_dir>/<profile>`. Replace that host-only directory inside this disposable
+    // workspace so only the client target's outputs are collected back to the client.
+    match fs::symlink_metadata(&dst) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            fs::remove_dir_all(&dst)
+                .with_context(|| format!("replace host output directory {}", dst.display()))?;
+        }
+        Ok(_) => {
+            fs::remove_file(&dst)
+                .with_context(|| format!("replace output path {}", dst.display()))?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect output path {}", dst.display()));
+        }
+    }
+    fs::rename(&canonical_src, &dst).with_context(|| {
+        format!(
+            "move default-target output {} to {}",
+            canonical_src.display(),
+            dst.display()
+        )
+    })?;
+
+    if let Some(artifact) = run_artifact {
+        let rel_src = path_string(canonical_src.strip_prefix(&root)?)?;
+        let rel_dst = path_string(dst.strip_prefix(&root)?)?;
+        artifact.executable = rewrite_relative_prefix(&artifact.executable, &rel_src, &rel_dst);
+        for dir in &mut artifact.library_dirs {
+            *dir = rewrite_relative_prefix(dir, &rel_src, &rel_dst);
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_relative_prefix(path: &str, old_prefix: &str, new_prefix: &str) -> String {
+    if path == old_prefix {
+        new_prefix.to_owned()
+    } else if let Some(rest) = path
+        .strip_prefix(old_prefix)
+        .and_then(|s| s.strip_prefix('/'))
+    {
+        format!("{new_prefix}/{rest}")
+    } else {
+        path.to_owned()
+    }
 }
 
 fn resolved_targets(
@@ -650,7 +770,7 @@ fn resolve_run_artifact_from_layout(
             .map(OsString::from)
             .or_else(|| std::env::var_os(name))
     };
-    let build_layout = layout(root, cwd, &request.argv, &environment, definition)?;
+    let build_layout = layout(root, cwd, &request.argv, &environment, definition, false)?;
     let output_dir = build_layout
         .outputs
         .first()
@@ -1547,6 +1667,70 @@ mod tests {
         assert_eq!(
             find_compile_time_manifest_dir_uses(root, &excluded, true),
             vec!["src/main.rs", "tests/it.rs"]
+        );
+    }
+
+    #[test]
+    fn flattens_default_target_output_replacing_host_profile_dir_and_updating_artifact() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname='api'\n").unwrap();
+        // Simulate host proc-macro/build-script output at `target/debug/` alongside
+        // client-target output at `target/aarch64-apple-darwin/debug/`.
+        fs::create_dir_all(root.join("target/debug/build")).unwrap();
+        fs::write(root.join("target/debug/build/host-script"), "linux-elf").unwrap();
+        fs::create_dir_all(root.join("target/aarch64-apple-darwin/debug/deps")).unwrap();
+        fs::write(root.join("target/aarch64-apple-darwin/debug/api"), "mach-o").unwrap();
+        fs::write(
+            root.join("target/aarch64-apple-darwin/debug/deps/lib.dylib"),
+            "dylib",
+        )
+        .unwrap();
+
+        let mut request = RunRequest {
+            root: path_string(&root).unwrap(),
+            cache_root: None,
+            client_target: Some("aarch64-apple-darwin".to_owned()),
+            cwd: path_string(&root).unwrap(),
+            argv: strings(&["cargo", "build"]),
+            env: BTreeMap::from([(
+                "CARGO_BUILD_TARGET".to_owned(),
+                "aarch64-apple-darwin".to_owned(),
+            )]),
+            terminal: crate::protocol::TerminalState::default(),
+            cargo_run: None,
+        };
+        let mut artifact = RunArtifact {
+            executable: "target/aarch64-apple-darwin/debug/api".to_owned(),
+            manifest_dir: String::new(),
+            library_dirs: vec![
+                "target/aarch64-apple-darwin/debug/deps".to_owned(),
+                "target/aarch64-apple-darwin/debug".to_owned(),
+            ],
+        };
+        flatten_default_target_output(&request, Some(&mut artifact)).unwrap();
+        assert_eq!(fs::read(root.join("target/debug/api")).unwrap(), b"mach-o");
+        assert!(root.join("target/debug/deps/lib.dylib").is_file());
+        assert!(!root.join("target/debug/build/host-script").exists());
+        assert!(!root.join("target/aarch64-apple-darwin/debug").exists());
+        assert_eq!(artifact.executable, "target/debug/api");
+        assert_eq!(
+            artifact.library_dirs,
+            vec!["target/debug/deps", "target/debug"]
+        );
+
+        // Release builds flatten to `target/release/`.
+        fs::create_dir_all(root.join("target/aarch64-apple-darwin/release")).unwrap();
+        fs::write(
+            root.join("target/aarch64-apple-darwin/release/api"),
+            "mach-o-rel",
+        )
+        .unwrap();
+        request.argv = strings(&["cargo", "build", "--release"]);
+        flatten_default_target_output(&request, None).unwrap();
+        assert_eq!(
+            fs::read(root.join("target/release/api")).unwrap(),
+            b"mach-o-rel"
         );
     }
 }

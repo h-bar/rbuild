@@ -154,33 +154,47 @@ This builds and runs the current local client, then executes `cargo build --lock
 on the configured remote machine, targeting the local client's platform by default.
 The remote host must have the corresponding cross-compilation toolchain installed.
 With this project's `CARGO_TARGET_DIR`, an Apple Silicon client collects its binary
-at `target/ubuntu-dev/aarch64-apple-darwin/debug/rbuild`.
+at `target/ubuntu-dev/debug/rbuild`.
 
 ## Local and remote execution
 
-`rbuild` accepts execution-mode flags before `<program>` (or `--`):
+`rbuild` accepts client options before `<program>` (or `--`):
 
 - `--local`: execute `<program> [arguments...]` directly on the local machine.
-  `rbuild.toml` is ignored completely (neither required nor read, and project
-  `[env.set]` values are not applied); the command inherits the local working
-  directory, environment, terminal, and signals directly.
+  `rbuild.toml` and user config are ignored completely (`[env.set]` is not
+  applied); the command inherits the local working directory, environment,
+  terminal, and signals directly.
 - `--remote`: execute `<program> [arguments...]` on the remote host even when
-  `RBUILD_LOCAL` is set or the command has no built-in definition (unsupported
-  commands run remotely without automatic artifact collection).
-- `RBUILD_LOCAL`: set to `1`, `true`, `yes`, or `on` to default to local mode
-  (`0`, `false`, `no`, `off`, empty, or unset leaves default behavior in effect).
+  `RBUILD_LOCAL`, CI detection, self-host detection, or unsupported-command
+  fallback would otherwise run locally (unsupported commands run remotely
+  without automatic artifact collection).
+- `--host <HOST>` (or `RBUILD_HOST`): override the remote SSH host.
+- `--root <DIR>` (or `RBUILD_ROOT`): use `<DIR>` as the local project sync root
+  without walking upward past it (ideal for nested checkouts such as cloned
+  dependencies under `target/`).
+- `RBUILD_LOCAL`: set to `1`, `true`, `yes`, or `on` to default to local mode,
+  or `0`, `false`, `no`, `off` to override CI and self-host auto-local behavior.
   CLI flags (`--local` / `--remote`) always take precedence over `RBUILD_LOCAL`.
-- Without `--local`, `--remote`, or `RBUILD_LOCAL`, commands matching a built-in
-  definition run remotely, while unsupported commands print a notice on `stderr`
-  and run locally.
+- Without `--local`, `--remote`, or `RBUILD_LOCAL`:
+  - Unsupported commands print a notice on `stderr` and run locally.
+  - CI environments (`CI=true` / `GITHUB_ACTIONS=true`) print a notice on
+    `stderr` and run locally.
+  - When the resolved `remote.host` matches this machine's hostname or
+    `[local] hosts` in `~/.config/rbuild/config.toml`, `rbuild` prints a notice
+    on `stderr` and runs locally instead of SSHing to itself.
+  - Otherwise, supported build commands run remotely (and SSH failures always
+    fail loudly without falling back).
 
 Flags after `<program>` or `--` are passed straight to the target command.
 
-## Project setup
+## Project and user setup
 
-Put `rbuild.toml` at the root of the local project:
+You can configure a project with `rbuild.toml` at the project root, set user-wide
+defaults in `${XDG_CONFIG_HOME:-~/.config}/rbuild/config.toml`, or pass
+`--host` / `RBUILD_HOST` for ad-hoc checkouts without any `rbuild.toml`:
 
 ```toml
+# Project rbuild.toml (or ~/.config/rbuild/config.toml for user-wide defaults)
 [remote]
 host = "ubuntu-dev"
 
@@ -190,6 +204,23 @@ forward = ["BUILD_LABEL"]
 [env.set]
 RUST_BACKTRACE = "1"
 ```
+
+User config (`~/.config/rbuild/config.toml`) also supports:
+
+```toml
+[sync]
+# Default exclusions used when a project root has no .rbuildignore:
+default_ignore = [".git", "target/", "node_modules/", ".DS_Store"]
+
+[local]
+# SSH host aliases that refer to this machine (runs locally with a notice):
+hosts = ["ubuntu-dev"]
+```
+
+When running in a nested checkout inside an ancestor project's `.rbuildignore`d
+directory (for example `target/daemon-src/foo`), `rbuild` automatically detaches
+from the ancestor's `rbuild.toml` and selects the nested checkout root (or pass
+`--root .` explicitly).
 
 Only `remote.host` is required; it uses your OpenSSH configuration. Defaults are
 persistent directories owned by the remote user, requiring no sudo:
@@ -237,11 +268,14 @@ node_modules/
 dist/
 ```
 
-Only `.rbuildignore` controls exclusion. Git tracking status and `.gitignore` do
-not affect uploads. Without `.rbuildignore`, every project file is eligible for
-sync. Excluded files are absent from the fresh workspace, so exclude local build
-outputs and install any required dependencies through the native build system.
-Files removed locally are absent from the next invocation automatically.
+Only `.rbuildignore` controls project-specific exclusion. Git tracking status
+and `.gitignore` do not affect uploads. When no `.rbuildignore` exists at the
+project root, `rbuild` applies safe default ignores (`.git`, `target/`,
+`node_modules/`, `.DS_Store`, customizable via `[sync] default_ignore` in
+`~/.config/rbuild/config.toml`). Excluded files are absent from the fresh
+workspace, so exclude local build outputs and install any required dependencies
+through the native build system. Files removed locally are absent from the next
+invocation automatically.
 
 ## Environment
 
@@ -259,8 +293,12 @@ Remote `PATH` and home settings remain in effect unless explicitly overridden.
 Included `.env` files are synced as files and loaded by the native command.
 
 The Cargo definitions forward `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
-`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and `CARGO_BUILD_TARGET`. Thus
-this runs the remote build with the supplied flags:
+`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_TARGET`,
+`CARGO_NET_GIT_FETCH_WITH_CLI`, `CARGO_NET_OFFLINE`, `RUST_BACKTRACE`,
+`RUST_LOG`, and `CARGO_TERM_COLOR`. (`rbuild setup` also
+sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` by default on remote hosts that have a
+Git credential helper configured.) Thus this runs the remote build with the
+supplied flags:
 
 ```sh
 RUSTFLAGS="-D warnings" rbuild cargo build
@@ -373,11 +411,16 @@ The bundled Cargo build rules collect broad output patterns:
 
 | Invocation | Standard collection paths |
 | --- | --- |
-| `cargo build` | `target/<client-target>/debug/*`, `Cargo.lock` |
-| `cargo build --release` or `cargo build -r` | `target/<client-target>/release/*`, `Cargo.lock` |
+| `cargo build` | `target/debug/*`, `Cargo.lock` |
+| `cargo build --release` or `cargo build -r` | `target/release/*`, `Cargo.lock` |
+| `cargo build --target <triple>` (or explicit `CARGO_BUILD_TARGET` / `.cargo/config.toml`) | `target/<triple>/debug/*`, `Cargo.lock` |
 
-`<client-target>` is the client's target triple, such as `aarch64-apple-darwin`.
-Explicit targets and target directories select their corresponding output paths.
+When `rbuild` injects the default client target automatically, it flattens the
+remote output directory from `target/<client-target>/<profile>` into
+`target/<profile>` inside the disposable remote workspace before collection, so
+outputs land at the exact same local paths (`target/debug/*`,
+`target/release/*`) as local Cargo. Explicit targets and target directories
+preserve Cargo's `target/<triple>/<profile>` layout.
 
 Matching directories are copied recursively, so extra matching build files may
 return to the Mac. Collection also works when the build reuses cached files.

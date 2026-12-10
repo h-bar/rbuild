@@ -1,21 +1,21 @@
 //! Select native tool defaults and the cache policy for a supported command. Native tools
 //! own their cache keys, validity, and locking; the worker only applies defaults.
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use anyhow::Result;
 
+use crate::cargo::PreparedEnv;
 use crate::definitions::{self, CacheKind};
 use crate::protocol::RunRequest;
 
-pub(crate) fn prepare(request: &RunRequest) -> Result<BTreeMap<String, String>> {
+pub(crate) fn prepare(request: &RunRequest) -> Result<PreparedEnv> {
     prepare_with_environment(request, |name| std::env::var_os(name))
 }
 
 fn prepare_with_environment(
     request: &RunRequest,
     inherited: impl Fn(&str) -> Option<OsString>,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<PreparedEnv> {
     match definitions::find(&request.argv).and_then(|definition| definition.cache) {
         Some(CacheKind::Cargo) => crate::cargo::prepare(request, inherited),
         // pnpm already uses a persistent, content-addressed store and native
@@ -23,9 +23,9 @@ fn prepare_with_environment(
         // build approvals, remote cache, and concurrent store access unchanged.
         Some(CacheKind::Pnpm) => {
             crate::pnpm::validate(request)?;
-            Ok(BTreeMap::new())
+            Ok(PreparedEnv::default())
         }
-        None => Ok(BTreeMap::new()),
+        None => Ok(PreparedEnv::default()),
     }
 }
 
@@ -34,6 +34,7 @@ mod tests {
     use super::*;
     use crate::paths::path_string;
     use crate::protocol::TerminalState;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::Path;
@@ -64,11 +65,13 @@ mod tests {
         for command in ["build", "b", "run", "r"] {
             let mut request = request(temp.path(), temp.path(), &["cargo", command]);
             request.cache_root = Some("/shared".into());
+            let prepared = prepare_with_environment(&request, |_| None).unwrap();
             assert_eq!(
-                prepare_with_environment(&request, |_| None).unwrap(),
+                prepared.env,
                 BTreeMap::from([("CARGO_BUILD_BUILD_DIR".into(), "/shared/cargo-build".into())]),
                 "missing native cache support for cargo {command}",
             );
+            assert!(!prepared.flatten_cargo_default_target);
         }
     }
 
@@ -84,11 +87,11 @@ mod tests {
             let mut request = request(Path::new("/absent"), Path::new("/absent"), args);
             request.cache_root = Some("/shared".into());
             request.client_target = Some("aarch64-apple-darwin".into());
-            assert!(
+            let prepared =
                 prepare_with_environment(&request, |_| panic!("no native settings needed"))
-                    .unwrap()
-                    .is_empty()
-            );
+                    .unwrap();
+            assert!(prepared.env.is_empty());
+            assert!(!prepared.flatten_cargo_default_target);
         }
     }
 
@@ -100,13 +103,14 @@ mod tests {
         let mut request = request(root, root, &["cargo", "build"]);
         request.cache_root = Some("/shared".into());
         assert_eq!(
-            prepare_with_environment(&request, |_| None).unwrap(),
+            prepare_with_environment(&request, |_| None).unwrap().env,
             BTreeMap::from([("CARGO_BUILD_BUILD_DIR".into(), "/shared/cargo-build".into())])
         );
         assert!(
             prepare_with_environment(&request, |name| (name == "CARGO_BUILD_BUILD_DIR")
                 .then(|| "target".into()))
             .unwrap()
+            .env
             .is_empty()
         );
         request
@@ -115,6 +119,7 @@ mod tests {
         assert!(
             prepare_with_environment(&request, |_| None)
                 .unwrap()
+                .env
                 .is_empty()
         );
         request.env.clear();
@@ -126,6 +131,7 @@ mod tests {
         assert!(
             prepare_with_environment(&request, |_| None)
                 .unwrap()
+                .env
                 .is_empty()
         );
         std::fs::remove_file(root.join(".cargo/config.toml")).unwrap();
@@ -135,6 +141,7 @@ mod tests {
         assert!(
             prepare_with_environment(&request, |_| None)
                 .unwrap()
+                .env
                 .is_empty()
         );
     }
@@ -180,10 +187,12 @@ mod tests {
                 request
                     .env
                     .insert("CARGO_BUILD_BUILD_DIR".into(), "target".into());
+                let prepared = prepare_with_environment(&request, |_| None).unwrap();
                 assert_eq!(
-                    prepare_with_environment(&request, |_| None).unwrap(),
+                    prepared.env,
                     BTreeMap::from([("CARGO_BUILD_TARGET".into(), target.into())]),
                 );
+                assert!(prepared.flatten_cargo_default_target);
             }
         }
     }
@@ -197,6 +206,7 @@ mod tests {
         request.client_target = Some("aarch64-apple-darwin".into());
         for args in [
             vec!["--target", "x86_64-unknown-linux-gnu"],
+            vec!["--target", "aarch64-apple-darwin"],
             vec![
                 "--target=x86_64-unknown-linux-gnu",
                 "--target=aarch64-unknown-linux-gnu",
@@ -207,30 +217,24 @@ mod tests {
         ] {
             let mut explicit = request.clone();
             explicit.argv.extend(args.iter().map(ToString::to_string));
-            assert!(
-                prepare_with_environment(&explicit, |_| None)
-                    .unwrap()
-                    .is_empty(),
-                "{args:?}"
-            );
+            let prepared = prepare_with_environment(&explicit, |_| None).unwrap();
+            assert!(prepared.env.is_empty(), "{args:?}");
+            assert!(!prepared.flatten_cargo_default_target, "{args:?}");
         }
-        for value in ["x86_64-unknown-linux-gnu", ""] {
+        for value in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", ""] {
             let mut explicit = request.clone();
             explicit
                 .env
                 .insert("CARGO_BUILD_TARGET".into(), value.into());
-            assert!(
-                prepare_with_environment(&explicit, |_| None)
-                    .unwrap()
-                    .is_empty()
-            );
-            assert!(
-                prepare_with_environment(&request, |name| {
-                    (name == "CARGO_BUILD_TARGET").then(|| value.into())
-                })
-                .unwrap()
-                .is_empty()
-            );
+            let prepared = prepare_with_environment(&explicit, |_| None).unwrap();
+            assert!(prepared.env.is_empty());
+            assert!(!prepared.flatten_cargo_default_target);
+            let inherited = prepare_with_environment(&request, |name| {
+                (name == "CARGO_BUILD_TARGET").then(|| value.into())
+            })
+            .unwrap();
+            assert!(inherited.env.is_empty());
+            assert!(!inherited.flatten_cargo_default_target);
         }
         // Project config, ancestor config and the remote Cargo home all count
         // as explicit selections, including multiple targets and an empty list.
@@ -240,19 +244,15 @@ mod tests {
             "[build]\ntarget=[]",
         ] {
             write(root, ".cargo/config.toml", contents);
-            assert!(
-                prepare_with_environment(&request, |_| None)
-                    .unwrap()
-                    .is_empty()
-            );
+            let prepared = prepare_with_environment(&request, |_| None).unwrap();
+            assert!(prepared.env.is_empty());
+            assert!(!prepared.flatten_cargo_default_target);
             let nested = root.join("nested");
             fs::create_dir_all(&nested).unwrap();
             request.cwd = path_string(&nested).unwrap();
-            assert!(
-                prepare_with_environment(&request, |_| None)
-                    .unwrap()
-                    .is_empty()
-            );
+            let nested_prepared = prepare_with_environment(&request, |_| None).unwrap();
+            assert!(nested_prepared.env.is_empty());
+            assert!(!nested_prepared.flatten_cargo_default_target);
             request.cwd = path_string(root).unwrap();
         }
         fs::remove_file(root.join(".cargo/config.toml")).unwrap();
@@ -262,13 +262,12 @@ mod tests {
             "config.toml",
             "[build]\ntarget='x86_64-unknown-linux-gnu'",
         );
-        assert!(
-            prepare_with_environment(&request, |name| {
-                (name == "CARGO_HOME").then(|| home.path().as_os_str().to_owned())
-            })
-            .unwrap()
-            .is_empty()
-        );
+        let home_prepared = prepare_with_environment(&request, |name| {
+            (name == "CARGO_HOME").then(|| home.path().as_os_str().to_owned())
+        })
+        .unwrap();
+        assert!(home_prepared.env.is_empty());
+        assert!(!home_prepared.flatten_cargo_default_target);
         write(
             root,
             "overrides.toml",
@@ -277,10 +276,8 @@ mod tests {
         request
             .argv
             .extend(["--config".into(), "overrides.toml".into()]);
-        assert!(
-            prepare_with_environment(&request, |_| None)
-                .unwrap()
-                .is_empty()
-        );
+        let override_prepared = prepare_with_environment(&request, |_| None).unwrap();
+        assert!(override_prepared.env.is_empty());
+        assert!(!override_prepared.flatten_cargo_default_target);
     }
 }

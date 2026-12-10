@@ -90,7 +90,9 @@ record = {'argv': args, 'cwd': os.getcwd(), 'rustflags': os.getenv('RUSTFLAGS'),
           'inputs': sorted(str(p.relative_to(pathlib.Path.cwd())) for p in pathlib.Path.cwd().rglob('*') if p.is_file()),
           'source': pathlib.Path('source.txt').read_text() if pathlib.Path('source.txt').exists() else None,
           'cargo_home': os.getenv('CARGO_HOME'), 'build_dir': os.getenv('CARGO_BUILD_BUILD_DIR'),
-          'wrapper': os.getenv('RUSTC_WRAPPER'), 'build_target': os.getenv('CARGO_BUILD_TARGET')}
+          'wrapper': os.getenv('RUSTC_WRAPPER'), 'build_target': os.getenv('CARGO_BUILD_TARGET'),
+          'git_fetch_with_cli': os.getenv('CARGO_NET_GIT_FETCH_WITH_CLI'),
+          'net_offline': os.getenv('CARGO_NET_OFFLINE')}
 cache = pathlib.Path(os.environ['CARGO_HOME']) / 'fixture-cache'
 record['shared_cache_hit'] = cache.exists()
 cache.parent.mkdir(parents=True, exist_ok=True)
@@ -199,10 +201,7 @@ sys.stderr.buffer.write(b'native stderr\x00\xfe\n')
     }
 
     fn target(&self, path: &str) -> PathBuf {
-        self.local
-            .join("target")
-            .join(env!("RBUILD_TARGET"))
-            .join(path)
+        self.local.join("target").join(path)
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -433,7 +432,11 @@ fn worker_builds_and_collects_for_a_different_client_platform() {
                 panic!("unexpected worker response: {response:?}");
             };
             assert_eq!(exit_code, 0);
-            assert!(files.contains(&format!("target/{target}/debug/api")));
+            assert!(files.contains(&"target/debug/api".to_owned()), "{files:?}");
+            assert!(
+                !files.iter().any(|path| path.contains(target)),
+                "default client target outputs must flatten to target/<profile>/: {files:?}"
+            );
             finished = true;
             break;
         }
@@ -473,8 +476,8 @@ fn fresh_invocations_sync_current_inputs_and_reuse_only_shared_native_caches() {
     for absent in [
         "gitignored-input.txt".to_owned(),
         "ignored/local-only".to_owned(),
-        format!("target/{}/debug/api", env!("RBUILD_TARGET")),
-        format!("target/{}/debug/unrelated-local", env!("RBUILD_TARGET")),
+        "target/debug/api".to_owned(),
+        "target/debug/unrelated-local".to_owned(),
     ] {
         assert!(
             !inputs.contains(&serde_json::json!(absent)),
@@ -519,12 +522,7 @@ fn absolute_declared_paths_map_without_shell_expansion() {
         target.to_str().unwrap(),
     ]);
     success(&output);
-    assert!(
-        target
-            .join(env!("RBUILD_TARGET"))
-            .join("debug/api")
-            .exists()
-    );
+    assert!(target.join("debug/api").exists());
     let args = fixture.invocations()[0]["argv"].as_array().unwrap().clone();
     assert_eq!(
         args[2],
@@ -1466,12 +1464,7 @@ fn cargo_supports_help_chdir_and_nested_symlink_rejection() {
         .output()
         .unwrap();
     success(&build);
-    assert!(
-        custom_target
-            .join(env!("RBUILD_TARGET"))
-            .join("release/api")
-            .is_file()
-    );
+    assert!(custom_target.join("release/api").is_file());
     assert!(subcrate.join("Cargo.lock").is_file());
     let last = fixture.invocations().pop().unwrap();
     assert!(last["unforwarded"].is_null());
@@ -1740,6 +1733,11 @@ fn real_cargo_run_compiles_remotely_executes_locally_and_warns_on_manifest_dir()
     )
     .unwrap();
     fs::write(
+        fixture.local.join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+    )
+    .unwrap();
+    fs::write(
         fixture.local.join("src/main.rs"),
         r#"use std::io::Read;
 
@@ -1841,6 +1839,16 @@ mod tests {
     assert_eq!(kv["LOCAL_SECRET"], "from-local-env");
     assert_eq!(kv["REMOTE_BASE"], "");
     assert_eq!(kv["STDIN"], "piped-input");
+
+    assert!(fixture.target("debug/runapp").is_file());
+    assert!(
+        !fixture
+            .local
+            .join("target")
+            .join(env!("RBUILD_TARGET"))
+            .exists(),
+        "default-target cargo run outputs must land in target/debug/"
+    );
 
     // Short alias `cargo r --bin helper` with positional args (no `--`) and non-zero exit code.
     let helper = fixture
@@ -2118,4 +2126,167 @@ with open(os.environ['RBUILD_TEST_UPDATE_AUDIT'], 'a') as f:
         1,
         "subsequent run must not re-run remote update"
     );
+}
+
+#[test]
+fn adhoc_nested_checkout_uses_user_config_cli_overrides_default_ignores_and_cargo_net_env() {
+    let fixture = Fixture::new();
+    let nested = fixture.local.join("target/daemon-src/cospace");
+    fs::create_dir_all(nested.join(".git")).unwrap();
+    fs::create_dir_all(nested.join("target/stale")).unwrap();
+    fs::create_dir_all(nested.join("node_modules/pkg")).unwrap();
+    fs::write(nested.join(".git/config"), "[core]\n").unwrap();
+    fs::write(nested.join(".DS_Store"), "finder metadata").unwrap();
+    fs::write(nested.join("target/stale/old"), "stale").unwrap();
+    fs::write(nested.join("node_modules/pkg/index.js"), "dep").unwrap();
+    fs::write(
+        nested.join("Cargo.toml"),
+        "[package]\nname = \"cospace\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(nested.join("source.txt"), "nested source").unwrap();
+
+    // User-level config in `$HOME/.config/rbuild/config.toml` supplies host + runner.
+    let user_config_dir = fixture.home.join(".config/rbuild");
+    fs::create_dir_all(&user_config_dir).unwrap();
+    let runner = fixture.bin.join("rbuild runner ' literal");
+    fs::write(
+        user_config_dir.join("config.toml"),
+        format!(
+            "[remote]\nhost = \"test-host\"\nrunner = {}\nroot = {}\n",
+            toml_string(&runner),
+            toml_string(&fixture.remote),
+        ),
+    )
+    .unwrap();
+
+    // Running plain `rbuild cargo build` inside `target/daemon-src/cospace` (which is inside
+    // ancestor's `.rbuildignore`d `target/`) detaches to `cospace`, applies default ignores,
+    // forwards CARGO_NET_GIT_FETCH_WITH_CLI + CARGO_NET_OFFLINE, and lands at `target/debug/api`.
+    let output = fixture
+        .command(&["cargo", "build"])
+        .current_dir(&nested)
+        .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    success(&output);
+    assert!(nested.join("target/debug/api").is_file());
+    let call = fixture.invocations().pop().unwrap();
+    assert_eq!(call["source"], "nested source");
+    assert_eq!(call["git_fetch_with_cli"], "true");
+    assert_eq!(call["net_offline"], "true");
+    let inputs: Vec<&str> = call["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(inputs.contains(&"source.txt"), "{inputs:?}");
+    assert!(
+        !inputs.iter().any(|path| path.starts_with(".git/")
+            || path.starts_with("target/")
+            || path.starts_with("node_modules/")
+            || *path == ".DS_Store"),
+        "default ignores must exclude VCS, build dirs, node_modules, and .DS_Store: {inputs:?}"
+    );
+
+    // Explicit `--root . --host test-host` works with NO `rbuild.toml` and NO user config host.
+    fs::write(
+        user_config_dir.join("config.toml"),
+        format!(
+            "[remote]\nrunner = {}\nroot = {}\n",
+            toml_string(&runner),
+            toml_string(&fixture.remote),
+        ),
+    )
+    .unwrap();
+    fs::remove_file(nested.join("target/debug/api")).unwrap();
+    let explicit = fixture
+        .command(&["--root", ".", "--host", "test-host", "cargo", "build"])
+        .current_dir(&nested)
+        .output()
+        .unwrap();
+    success(&explicit);
+    assert!(nested.join("target/debug/api").is_file());
+}
+
+#[test]
+fn ci_and_self_host_auto_run_locally_unless_remote_is_forced() {
+    let fixture = Fixture::new();
+    let ssh_log = fixture._temp.path().join("ssh.log");
+
+    // `CI=true` runs locally with a notice and never invokes SSH.
+    let ci_run = fixture
+        .command(&["cargo", "build"])
+        .env("CI", "true")
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&ci_run);
+    assert!(!ssh_log.exists(), "CI auto-local must not invoke SSH");
+    let ci_stderr = String::from_utf8_lossy(&ci_run.stderr);
+    assert!(
+        ci_stderr.contains("rbuild: CI environment detected; running locally"),
+        "{ci_stderr}"
+    );
+
+    // `--remote` overrides `CI=true`.
+    let ci_forced = fixture
+        .command(&["--remote", "cargo", "build"])
+        .env("CI", "true")
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&ci_forced);
+    assert!(ssh_log.exists(), "--remote must override CI auto-local");
+    fs::remove_file(&ssh_log).unwrap();
+
+    // `RBUILD_LOCAL=0` also overrides `GITHUB_ACTIONS=true`.
+    let gha_forced = fixture
+        .command(&["cargo", "build"])
+        .env("GITHUB_ACTIONS", "true")
+        .env("RBUILD_LOCAL", "0")
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&gha_forced);
+    assert!(
+        ssh_log.exists(),
+        "RBUILD_LOCAL=0 must override GITHUB_ACTIONS auto-local"
+    );
+    fs::remove_file(&ssh_log).unwrap();
+
+    // `[local] hosts = ["test-host"]` in user config detects self-host and runs locally.
+    let user_config_dir = fixture.home.join(".config/rbuild");
+    fs::create_dir_all(&user_config_dir).unwrap();
+    fs::write(
+        user_config_dir.join("config.toml"),
+        "[local]\nhosts = [\"test-host\"]\n",
+    )
+    .unwrap();
+    let self_host = fixture
+        .command(&["cargo", "build"])
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&self_host);
+    assert!(
+        !ssh_log.exists(),
+        "self-host auto-local must not invoke SSH"
+    );
+    let self_stderr = String::from_utf8_lossy(&self_host.stderr);
+    assert!(
+        self_stderr.contains("rbuild: remote host \"test-host\" is this machine; running locally"),
+        "{self_stderr}"
+    );
+
+    // `--remote` overrides self-host detection.
+    let self_forced = fixture
+        .command(&["--remote", "cargo", "build"])
+        .env("RBUILD_TEST_SSH_LOG", &ssh_log)
+        .output()
+        .unwrap();
+    success(&self_forced);
+    assert!(ssh_log.exists(), "--remote must override self-host check");
 }

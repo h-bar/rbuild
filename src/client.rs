@@ -15,7 +15,7 @@ use signal_hook::consts::signal::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIG
 use signal_hook::iterator::Signals;
 
 use crate::cargo::CargoRunInvocation;
-use crate::config::{Project, prepare_invocation};
+use crate::config::{DiscoverOptions, Project, UserConfig, prepare_invocation};
 use crate::paths::join_path;
 use crate::protocol::{
     CargoMessageFormat, REQUEST, RESIZE, RESPONSE, RunArtifact, SIGNAL, STDERR, STDIN,
@@ -24,35 +24,77 @@ use crate::protocol::{
 };
 use crate::sync;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionMode {
+    #[default]
     Auto,
     Local,
     Remote,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResolvedExecution {
-    Local { notify_unsupported: bool },
-    Remote,
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClientOptions {
+    pub mode: ExecutionMode,
+    pub host: Option<String>,
+    pub root: Option<PathBuf>,
 }
 
-pub fn run(argv: Vec<String>, mode: ExecutionMode) -> Result<i32> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalReason {
+    Explicit,
+    UnsupportedCommand,
+    CiEnvironment,
+    SelfHost(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedExecution {
+    Local(LocalReason),
+    Remote { check_self_host: bool },
+}
+
+pub fn run(argv: Vec<String>, options: ClientOptions) -> Result<i32> {
     ensure!(!argv.is_empty(), "no command supplied");
     let rbuild_local = env::var_os("RBUILD_LOCAL");
-    match resolve_execution(mode, rbuild_local.as_deref(), &argv)? {
-        ResolvedExecution::Local { notify_unsupported } => {
-            return run_local(&argv, notify_unsupported);
+    let ci = env::var_os("CI");
+    let github_actions = env::var_os("GITHUB_ACTIONS");
+    let check_self_host = match resolve_execution(
+        options.mode,
+        rbuild_local.as_deref(),
+        ci.as_deref(),
+        github_actions.as_deref(),
+        &argv,
+    )? {
+        ResolvedExecution::Local(reason) => {
+            return run_local(&argv, reason);
         }
-        ResolvedExecution::Remote => {}
-    }
+        ResolvedExecution::Remote { check_self_host } => check_self_host,
+    };
 
     let cwd = env::current_dir().context("read current directory")?;
-    let mut project = Project::discover(&cwd)?;
+    let user_config = UserConfig::load()?;
+    let discover_options = DiscoverOptions {
+        host: options.host.or_else(|| non_empty_env_string("RBUILD_HOST")),
+        root: options.root.or_else(|| non_empty_env_path("RBUILD_ROOT")),
+    };
+    let mut project = Project::resolve(&cwd, &discover_options, &user_config)?;
+    if check_self_host
+        && is_local_host(
+            &project.config.remote.host,
+            &user_config.local.hosts,
+            local_hostname().as_deref(),
+        )
+    {
+        return run_local(
+            &argv,
+            LocalReason::SelfHost(project.config.remote.host.clone()),
+        );
+    }
+
     let environment: BTreeMap<String, String> = env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
-    let ignore = sync::read_ignore(&project.root)?;
+    let ignore = sync::effective_ignore(&project.root, user_config.sync.default_ignore.as_deref())?;
     let local_excludes = sync::excluded_paths(&project.root, ignore.as_deref())?;
 
     let cargo_run = crate::cargo::parse_cargo_run(&argv).filter(|run| !run.no_exec);
@@ -165,55 +207,132 @@ pub fn run(argv: Vec<String>, mode: ExecutionMode) -> Result<i32> {
 fn resolve_execution(
     mode: ExecutionMode,
     rbuild_local: Option<&OsStr>,
+    ci: Option<&OsStr>,
+    github_actions: Option<&OsStr>,
     argv: &[String],
 ) -> Result<ResolvedExecution> {
     match mode {
-        ExecutionMode::Local => Ok(ResolvedExecution::Local {
-            notify_unsupported: false,
+        ExecutionMode::Local => Ok(ResolvedExecution::Local(LocalReason::Explicit)),
+        ExecutionMode::Remote => Ok(ResolvedExecution::Remote {
+            check_self_host: false,
         }),
-        ExecutionMode::Remote => Ok(ResolvedExecution::Remote),
         ExecutionMode::Auto => {
-            if parse_local_env(rbuild_local)? {
-                return Ok(ResolvedExecution::Local {
-                    notify_unsupported: false,
-                });
+            if let Some(local) = parse_local_env(rbuild_local)? {
+                if local {
+                    return Ok(ResolvedExecution::Local(LocalReason::Explicit));
+                }
+                if crate::definitions::find(argv).is_some() {
+                    return Ok(ResolvedExecution::Remote {
+                        check_self_host: false,
+                    });
+                }
+                return Ok(ResolvedExecution::Local(LocalReason::UnsupportedCommand));
             }
-            if crate::definitions::find(argv).is_some() {
-                Ok(ResolvedExecution::Remote)
-            } else {
-                Ok(ResolvedExecution::Local {
-                    notify_unsupported: true,
-                })
+            if crate::definitions::find(argv).is_none() {
+                return Ok(ResolvedExecution::Local(LocalReason::UnsupportedCommand));
             }
+            if is_ci_env(ci, github_actions) {
+                return Ok(ResolvedExecution::Local(LocalReason::CiEnvironment));
+            }
+            Ok(ResolvedExecution::Remote {
+                check_self_host: true,
+            })
         }
     }
 }
 
-fn parse_local_env(value: Option<&OsStr>) -> Result<bool> {
+fn parse_local_env(value: Option<&OsStr>) -> Result<Option<bool>> {
     let Some(value) = value else {
-        return Ok(false);
+        return Ok(None);
     };
     let text = value
         .to_str()
         .context("invalid RBUILD_LOCAL value (must be valid UTF-8)")?;
     match text.to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" => Ok(false),
-        "1" | "true" | "yes" | "on" => Ok(true),
+        "" => Ok(None),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
         _ => {
             bail!("invalid RBUILD_LOCAL value {text:?} (expected 1/true/yes/on or 0/false/no/off)")
         }
     }
 }
 
-fn run_local(argv: &[String], notify_unsupported: bool) -> Result<i32> {
+fn is_ci_env(ci: Option<&OsStr>, github_actions: Option<&OsStr>) -> bool {
+    [ci, github_actions].into_iter().any(|value| {
+        value
+            .and_then(OsStr::to_str)
+            .is_some_and(|text| matches!(text.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    })
+}
+
+fn is_local_host(
+    remote_host: &str,
+    configured_local_hosts: &[String],
+    machine_hostname: Option<&str>,
+) -> bool {
+    let host_part = remote_host
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(remote_host);
+    if configured_local_hosts.iter().any(|entry| {
+        entry.eq_ignore_ascii_case(remote_host) || entry.eq_ignore_ascii_case(host_part)
+    }) {
+        return true;
+    }
+    if let Some(local) = machine_hostname {
+        let local_short = local.split('.').next().unwrap_or(local);
+        if host_part.eq_ignore_ascii_case(local)
+            || (!host_part.contains('.') && host_part.eq_ignore_ascii_case(local_short))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn local_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = std::str::from_utf8(&buf[..len]).ok()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn non_empty_env_string(name: &str) -> Option<String> {
+    let value = env::var_os(name)?;
+    let text = value.into_string().ok()?;
+    (!text.is_empty()).then_some(text)
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    let value = env::var_os(name)?;
+    (!value.is_empty()).then(|| PathBuf::from(value))
+}
+
+fn run_local(argv: &[String], reason: LocalReason) -> Result<i32> {
     let (program, args) = argv.split_first().context("no command supplied")?;
-    if notify_unsupported {
-        let label = crate::definitions::command_label(argv);
+    let notice = match reason {
+        LocalReason::Explicit => None,
+        LocalReason::UnsupportedCommand => {
+            let label = crate::definitions::command_label(argv);
+            Some(format!(
+                "rbuild: unsupported command {label:?}; running locally (pass --remote to run remotely)"
+            ))
+        }
+        LocalReason::CiEnvironment => Some(
+            "rbuild: CI environment detected; running locally (pass --remote or set RBUILD_LOCAL=0 to run remotely)"
+                .to_owned(),
+        ),
+        LocalReason::SelfHost(host) => Some(format!(
+            "rbuild: remote host {host:?} is this machine; running locally (pass --remote to force SSH)"
+        )),
+    };
+    if let Some(notice) = notice {
         let mut stderr = io::stderr().lock();
-        let _ = writeln!(
-            stderr,
-            "rbuild: unsupported command {label:?}; running locally (pass --remote to run remotely)"
-        );
+        let _ = writeln!(stderr, "{notice}");
         let _ = stderr.flush();
     }
     let error = Command::new(program).args(args).exec();
@@ -725,72 +844,169 @@ mod tests {
     }
 
     #[test]
-    fn resolves_execution_mode_with_cli_precedence_over_env_and_fallback() {
+    fn resolves_execution_mode_with_cli_precedence_over_env_ci_and_fallback() {
         let supported = ["cargo", "build"].map(str::to_owned);
         let unsupported = ["cargo", "fmt"].map(str::to_owned);
 
         assert_eq!(
-            resolve_execution(ExecutionMode::Local, Some(OsStr::new("0")), &supported).unwrap(),
-            ResolvedExecution::Local {
-                notify_unsupported: false
-            }
+            resolve_execution(
+                ExecutionMode::Local,
+                Some(OsStr::new("0")),
+                None,
+                None,
+                &supported
+            )
+            .unwrap(),
+            ResolvedExecution::Local(LocalReason::Explicit)
         );
         assert_eq!(
-            resolve_execution(ExecutionMode::Remote, Some(OsStr::new("1")), &supported).unwrap(),
-            ResolvedExecution::Remote
+            resolve_execution(
+                ExecutionMode::Remote,
+                Some(OsStr::new("1")),
+                Some(OsStr::new("true")),
+                Some(OsStr::new("true")),
+                &supported
+            )
+            .unwrap(),
+            ResolvedExecution::Remote {
+                check_self_host: false
+            }
         );
         assert_eq!(
             resolve_execution(
                 ExecutionMode::Remote,
                 Some(OsStr::new("invalid")),
+                None,
+                None,
                 &unsupported
             )
             .unwrap(),
-            ResolvedExecution::Remote
+            ResolvedExecution::Remote {
+                check_self_host: false
+            }
         );
 
         for truthy in ["1", "true", "TRUE", "yes", "on"] {
             assert_eq!(
-                resolve_execution(ExecutionMode::Auto, Some(OsStr::new(truthy)), &supported)
-                    .unwrap(),
-                ResolvedExecution::Local {
-                    notify_unsupported: false
-                },
+                resolve_execution(
+                    ExecutionMode::Auto,
+                    Some(OsStr::new(truthy)),
+                    None,
+                    None,
+                    &supported
+                )
+                .unwrap(),
+                ResolvedExecution::Local(LocalReason::Explicit),
                 "expected RBUILD_LOCAL={truthy} to select local mode"
             );
             assert_eq!(
-                resolve_execution(ExecutionMode::Auto, Some(OsStr::new(truthy)), &unsupported)
-                    .unwrap(),
-                ResolvedExecution::Local {
-                    notify_unsupported: false
-                },
+                resolve_execution(
+                    ExecutionMode::Auto,
+                    Some(OsStr::new(truthy)),
+                    None,
+                    None,
+                    &unsupported
+                )
+                .unwrap(),
+                ResolvedExecution::Local(LocalReason::Explicit),
                 "expected RBUILD_LOCAL={truthy} to suppress fallback notice"
             );
         }
 
-        for falsy in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
-        ] {
-            let value = falsy.map(OsStr::new);
+        // Unset or empty RBUILD_LOCAL enables CI auto-local and self-host checking.
+        for unset in [None, Some("")] {
+            let value = unset.map(OsStr::new);
             assert_eq!(
-                resolve_execution(ExecutionMode::Auto, value, &supported).unwrap(),
-                ResolvedExecution::Remote
+                resolve_execution(ExecutionMode::Auto, value, None, None, &supported).unwrap(),
+                ResolvedExecution::Remote {
+                    check_self_host: true
+                }
             );
             assert_eq!(
-                resolve_execution(ExecutionMode::Auto, value, &unsupported).unwrap(),
-                ResolvedExecution::Local {
-                    notify_unsupported: true
+                resolve_execution(
+                    ExecutionMode::Auto,
+                    value,
+                    Some(OsStr::new("true")),
+                    None,
+                    &supported
+                )
+                .unwrap(),
+                ResolvedExecution::Local(LocalReason::CiEnvironment)
+            );
+            assert_eq!(
+                resolve_execution(
+                    ExecutionMode::Auto,
+                    value,
+                    None,
+                    Some(OsStr::new("true")),
+                    &supported
+                )
+                .unwrap(),
+                ResolvedExecution::Local(LocalReason::CiEnvironment)
+            );
+            assert_eq!(
+                resolve_execution(ExecutionMode::Auto, value, None, None, &unsupported).unwrap(),
+                ResolvedExecution::Local(LocalReason::UnsupportedCommand)
+            );
+        }
+
+        // Explicit falsy RBUILD_LOCAL overrides CI and self-host auto-local.
+        for falsy in ["0", "false", "no", "off"] {
+            let value = Some(OsStr::new(falsy));
+            assert_eq!(
+                resolve_execution(
+                    ExecutionMode::Auto,
+                    value,
+                    Some(OsStr::new("true")),
+                    Some(OsStr::new("true")),
+                    &supported
+                )
+                .unwrap(),
+                ResolvedExecution::Remote {
+                    check_self_host: false
                 }
+            );
+            assert_eq!(
+                resolve_execution(ExecutionMode::Auto, value, None, None, &unsupported).unwrap(),
+                ResolvedExecution::Local(LocalReason::UnsupportedCommand)
             );
         }
 
         assert!(
-            resolve_execution(ExecutionMode::Auto, Some(OsStr::new("maybe")), &supported).is_err()
+            resolve_execution(
+                ExecutionMode::Auto,
+                Some(OsStr::new("maybe")),
+                None,
+                None,
+                &supported
+            )
+            .is_err()
         );
+    }
+
+    #[test]
+    fn detects_local_host_from_user_config_or_machine_hostname() {
+        let configured = vec!["my-builder".to_owned(), "dev@box".to_owned()];
+        assert!(is_local_host("my-builder", &configured, None));
+        assert!(is_local_host("ubuntu@my-builder", &configured, None));
+        assert!(is_local_host("dev@box", &configured, None));
+        assert!(is_local_host("ubuntu-dev", &[], Some("ubuntu-dev")));
+        assert!(is_local_host(
+            "ubuntu@ubuntu-dev",
+            &[],
+            Some("ubuntu-dev.lan")
+        ));
+        assert!(is_local_host("ubuntu-dev.lan", &[], Some("ubuntu-dev.lan")));
+        assert!(!is_local_host(
+            "ubuntu-dev.other.example",
+            &[],
+            Some("ubuntu-dev.lan")
+        ));
+        assert!(!is_local_host(
+            "remote-host",
+            &configured,
+            Some("ubuntu-dev")
+        ));
+        assert!(!is_local_host("localhost", &[], Some("ubuntu-dev")));
     }
 }
